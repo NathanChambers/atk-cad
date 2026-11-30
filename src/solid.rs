@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod parameter_geometry;
+pub(crate) use parameter_geometry::{BoxPlaneDependencies, ParameterGeometry};
+
 pub(crate) const CYLINDER_SIDES: i32 = 40;
 
 #[derive(Deserialize, Serialize)]
@@ -224,6 +227,8 @@ enum Operation {
 pub(crate) struct SolidModel {
     pub(crate) input: SolidInput,
     shape: Manifold,
+    parameter_dependencies: Vec<String>,
+    box_plane_dependencies: BoxPlaneDependencies,
 }
 
 pub(crate) struct Bore {
@@ -254,6 +259,17 @@ pub(crate) struct SurfaceMesh {
 }
 
 impl SolidModel {
+    pub(crate) fn with_parameter_dependencies(
+        input: SolidInput,
+        parameter_dependencies: Vec<String>,
+        box_plane_dependencies: BoxPlaneDependencies,
+    ) -> Result<Self, String> {
+        let mut solid = Self::new(input)?;
+        solid.parameter_dependencies = parameter_dependencies;
+        solid.box_plane_dependencies = box_plane_dependencies;
+        Ok(solid)
+    }
+
     pub(crate) fn new(mut input: SolidInput) -> Result<Self, String> {
         input.name = valid_name(&input.name)?;
         if input.operations.len() > 64 {
@@ -277,7 +293,16 @@ impl SolidModel {
             return Err("Construction must resolve to a single closed shell".into());
         }
 
-        Ok(Self { input, shape })
+        Ok(Self {
+            input,
+            shape,
+            parameter_dependencies: Vec::new(),
+            box_plane_dependencies: BoxPlaneDependencies::default(),
+        })
+    }
+
+    pub(crate) fn parameter_dependencies(&self) -> &[String] {
+        &self.parameter_dependencies
     }
 
     pub(crate) fn inspect(&self) -> Value {
@@ -617,16 +642,7 @@ impl Primitive {
                 let shape = if radius == 0.0 {
                     Manifold::cube(size, false)
                 } else {
-                    let corners = rounded_box_corners([size.x, size.y, size.z], radius);
-                    let mut ring = Vec::with_capacity(32);
-                    for [x, y, start] in corners {
-                        for index in 0..8 {
-                            let angle = (start + f64::from(index) * 90.0 / 7.0).to_radians();
-                            let (sin, cos) = angle.sin_cos();
-                            ring.push(Vec2::new(x + radius * cos, y + radius * sin));
-                        }
-                    }
-
+                    let ring = rounded_box_outline([size.x, size.y, size.z], radius);
                     Manifold::extrude(&vec![ring], size.z, 0, 0.0, Vec2::new(1.0, 1.0))
                 };
                 Ok(shape.translate(min))
@@ -659,6 +675,19 @@ fn rounded_box_corners([width, depth, _]: [f64; 3], radius: f64) -> [[f64; 3]; 4
         [radius, depth - radius, 90.0],
         [radius, radius, 180.0],
     ]
+}
+
+fn rounded_box_outline(size: [f64; 3], radius: f64) -> Vec<Vec2> {
+    let corners = rounded_box_corners(size, radius);
+    let mut ring = Vec::with_capacity(32);
+    for [x, y, start] in corners {
+        for index in 0..8 {
+            let angle = (start + f64::from(index) * 90.0 / 7.0).to_radians();
+            let (sin, cos) = angle.sin_cos();
+            ring.push(Vec2::new(x + radius * cos, y + radius * sin));
+        }
+    }
+    ring
 }
 
 fn intersection_volume(a: &Manifold, b: &Manifold) -> Result<f64, String> {

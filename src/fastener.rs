@@ -1,6 +1,7 @@
 use crate::model::{micrometres, mm};
+use crate::parameters::Parameters;
 use crate::solid::{Bore, CYLINDER_SIDES, SolidModel};
-use crate::storage::{Model, load_model, session_dir};
+use crate::storage::{Model, load_model_with_parameters, session_dir};
 use manifold_rust::linalg::{Vec2, dot2};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -156,8 +157,9 @@ pub(crate) fn check_join(project: &Path, input: JoinInput) -> Result<Value, Stri
         );
     }
 
-    let (plate, clearance) = load_bore(project, &input.clearance)?;
-    let (base, receiver) = load_bore(project, &input.receiver)?;
+    let parameters = Parameters::load(project)?;
+    let (plate, clearance) = load_bore(project, &parameters, &input.clearance)?;
+    let (base, receiver) = load_bore(project, &parameters, &input.receiver)?;
     let grip = seat - interface;
     let insertion = length - grip;
     let depth = interface - receiver.z_mm[0];
@@ -210,9 +212,13 @@ fn socket_head(size: &str) -> Option<(&'static str, f64, f64, f64)> {
     SOCKET_HEAD.iter().copied().find(|row| row.0 == size)
 }
 
-fn load_bore(project: &Path, reference: &BoreReference) -> Result<(Box<SolidModel>, Bore), String> {
+fn load_bore(
+    project: &Path,
+    parameters: &Parameters,
+    reference: &BoreReference,
+) -> Result<(Box<SolidModel>, Bore), String> {
     let path = session_dir(project, &reference.session)?.join("part.json");
-    let Model::Solid(solid) = load_model(&path)? else {
+    let Model::Solid(solid) = load_model_with_parameters(&path, parameters)? else {
         return Err(format!(
             "Session '{}' must contain a constructed solid",
             reference.session

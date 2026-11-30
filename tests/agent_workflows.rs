@@ -168,3 +168,65 @@ fn feature_measurements_match_mcp_and_leave_the_model_unchanged() {
     }
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn shared_parameters_regenerate_sources_and_reject_invalid_updates_atomically() {
+    let project = TestDirectory::new();
+    let args = &["--session", "tray"];
+    let initial = json!({"command":"set_parameters","parameters":{
+        "seat_z_mm":10,
+        "lid_top_mm":{"expr":["+",{"param":"seat_z_mm"},2.4]}
+    }});
+    assert!(run(&project.0, args, &initial).0.status.success());
+
+    for (session, lower, upper) in [
+        ("tray", json!(0), json!({"param":"seat_z_mm"})),
+        (
+            "lid",
+            json!({"param":"seat_z_mm"}),
+            json!({"param":"lid_top_mm"}),
+        ),
+    ] {
+        let construction = json!({"command":"set_solid","solid":{
+            "name":session,"base":{"shape":"box","min_mm":[0,0,lower],"max_mm":[20,15,upper]},
+            "operations":[]
+        }});
+        let (output, reply) = run(&project.0, &["--session", session], &construction);
+        assert!(output.status.success(), "{reply}");
+        assert_eq!(reply["result"]["recipe"], construction["solid"]);
+    }
+    let tray_path = project.0.join(".cad/session-tray/part.json");
+    let lid_path = project.0.join(".cad/session-lid/part.json");
+    let original = [fs::read(&tray_path).unwrap(), fs::read(&lid_path).unwrap()];
+
+    let patch = json!({"parameters":{"seat_z_mm":15}});
+    let mcp_request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"set_parameters","arguments":patch}});
+    let (_, mcp) = run(&project.0, &["--mcp"], &mcp_request);
+    assert_eq!(mcp["result"]["isError"], false);
+    assert_eq!(
+        mcp["result"]["structuredContent"]["result"]["validated_sessions"],
+        json!(["lid", "tray"])
+    );
+    let (_, tray) = run(&project.0, args, &json!({"command":"inspect"}));
+    let (_, lid) = run(
+        &project.0,
+        &["--session", "lid"],
+        &json!({"command":"inspect"}),
+    );
+    assert_eq!(tray["result"]["bounds_mm"]["max"][2], 15.0);
+    assert_eq!(lid["result"]["bounds_mm"]["min"][2], 15.0);
+    assert_eq!(lid["result"]["bounds_mm"]["max"][2], 17.4);
+
+    let parameter_path = project.0.join(".cad/parameters.json");
+    let updated = fs::read(&parameter_path).unwrap();
+    let invalid = json!({"command":"set_parameters","parameters":{"seat_z_mm":-1}});
+    let (output, rejected) = run(&project.0, args, &invalid);
+    assert!(!output.status.success());
+    assert!(rejected["error"].as_str().unwrap().contains("tray"));
+    assert_eq!(fs::read(parameter_path).unwrap(), updated);
+    assert_eq!(
+        [fs::read(tray_path).unwrap(), fs::read(lid_path).unwrap()],
+        original
+    );
+}

@@ -11,6 +11,7 @@
 <body>
     <main id="viewer">
         <canvas id="model" tabindex="0" aria-label="3D part. Use arrow keys to orbit, Shift with arrow keys to pan, and plus or minus to zoom." aria-describedby="controls"></canvas>
+        <svg id="parameter-dimension-overlay" aria-hidden="true" hidden></svg>
         <svg id="measure-overlay" aria-hidden="true" hidden></svg>
         <span id="measure-hover" aria-hidden="true" hidden></span>
         <header>
@@ -52,6 +53,9 @@
                 </button>
                 <button id="assembly-toggle" type="button" class="icon-control" aria-label="Assembly parts" title="Assembly parts" aria-controls="assembly-panel" aria-expanded="false" hidden>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg>
+                </button>
+                <button id="parameters-open" type="button" class="icon-control" aria-label="Parameters" aria-controls="parameters-popover" aria-expanded="false" aria-haspopup="dialog" title="Parameters" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h9m4 0h3M4 18h2m4 0h10M8 4v4m9 2v4M6 16v4"/></svg>
                 </button>
                 <button id="drawing-open" type="button" class="icon-control" popovertarget="drawing-popover" aria-label="Engineering drawing" title="Engineering drawing" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5Z"/><path d="M14 3v5h5M8 12h8m-8 4h6"/></svg>
@@ -163,6 +167,22 @@
                 </button>
             </div>
             <div class="drawing-sheet"><img id="sheet" alt="Dimensioned top, front, and right views of the current part"></div>
+        </section>
+        <section id="parameters-popover" popover="manual" role="dialog" aria-labelledby="parameters-title">
+            <div class="parameters-heading">
+                <h2 id="parameters-title">Project parameters</h2>
+                <button type="button" class="icon-control" popovertarget="parameters-popover" popovertargetaction="hide" aria-label="Close parameters" title="Close parameters" autofocus>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="parameter-filter">
+                <p id="parameter-highlight-status" role="status"></p>
+                <button id="parameter-show-all" type="button" disabled>Show all</button>
+            </div>
+            <table aria-labelledby="parameters-title">
+                <thead><tr><th scope="col">Name</th><th scope="col">Value</th><th scope="col">Definition</th></tr></thead>
+                <tbody id="parameter-rows"></tbody>
+            </table>
         </section>
     </main>
 </body>

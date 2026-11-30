@@ -1,5 +1,5 @@
 import { ModelView } from './model.js';
-import { MeasurementOverlay } from './measure.js';
+import { annotationDepthToleranceMm, dimensionGraphics, MeasurementOverlay, valueLabel } from './measure.js';
 import { ProjectBrowser } from './project-browser.js';
 
 const workspacePath = document.querySelector('#workspace-path');
@@ -13,6 +13,14 @@ const drawingOpen = document.querySelector('#drawing-open');
 const drawingPopover = document.querySelector('#drawing-popover');
 const drawingTitle = document.querySelector('#drawing-title');
 const sheet = document.querySelector('#sheet');
+const parametersOpen = document.querySelector('#parameters-open');
+const parametersPopover = document.querySelector('#parameters-popover');
+const parameterDimensionOverlay = document.querySelector('#parameter-dimension-overlay');
+const parameterRows = document.querySelector('#parameter-rows');
+const parameterHighlightStatus = document.querySelector('#parameter-highlight-status');
+const parameterShowAll = document.querySelector('#parameter-show-all');
+const parameterButtons = new Map();
+const parameterOperators = { '+': '+', '-': '−', '*': '×', '/': '÷' };
 const canvas = document.querySelector('#model');
 const assemblyToggle = document.querySelector('#assembly-toggle');
 const assemblyPanel = document.querySelector('#assembly-panel');
@@ -28,6 +36,13 @@ let selected = initialLocation.searchParams.get('session');
 let pendingPlacement = initialLocation.searchParams.get('item');
 let shown = null;
 let loaded = null;
+let loadedModel = null;
+let loadedParameters = null;
+let parameterOverlayOpen = false;
+let selectedParameter = null;
+let standaloneDependencies = [];
+let standaloneParameterGeometry = [];
+let parameterDimensions = [];
 let drawingSvg = null;
 let sheetUrl = null;
 let pending = null;
@@ -44,7 +59,7 @@ let selectedItem = null;
 const projectBrowser = new ProjectBrowser(workspacePicker, selectWorkspace);
 
 try {
-    model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem);
+    model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem, paintParameterDimensions);
     measurement = new MeasurementOverlay(model);
     model.measurement = measurement;
 } catch (error) {
@@ -55,6 +70,7 @@ canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     modelError = 'The 3D context was lost. Reload the viewer to reconnect.';
     enableCamera(false);
+    paintParameterDimensions();
     updateMeasurement();
     updateAssemblyControls();
     showStatus(modelError);
@@ -66,7 +82,14 @@ document.addEventListener('keydown', event => {
         event.preventDefault();
         openWorkspacePicker();
     }
-    if (event.key === 'Escape' && measurement?.active && !workspacePicker.open && !drawingPopover.matches(':popover-open')) {
+    if (event.key !== 'Escape') return;
+
+    if (parameterOverlayOpen) {
+        event.preventDefault();
+        closeParameters();
+        return;
+    }
+    if (measurement?.active && !workspacePicker.open && !drawingPopover.matches(':popover-open')) {
         measurement.clear();
     }
 });
@@ -84,11 +107,31 @@ framePart.addEventListener('click', () => {
     if (!modelError) model.framePart(selectedItem);
 });
 drawingPopover.addEventListener('beforetoggle', event => {
+    if (event.newState === 'open') closeParameters();
     setSheet(event.newState === 'open' ? drawingSvg : null);
 });
+parametersOpen.addEventListener('click', () => {
+    if (parameterOverlayOpen) {
+        closeParameters();
+        return;
+    }
+    if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
+    parametersPopover.showPopover();
+});
+parametersPopover.addEventListener('beforetoggle', event => {
+    parameterOverlayOpen = event.newState === 'open';
+    selectedParameter = null;
+    parametersOpen.setAttribute('aria-expanded', String(parameterOverlayOpen));
+    updateParameterOverlay();
+});
+parameterShowAll.addEventListener('click', () => selectParameter(null));
+for (const button of document.querySelectorAll('#measure-mode-inspect, #measure-mode-distance')) {
+    button.addEventListener('click', closeParameters);
+}
 
 function openWorkspacePicker() {
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
+    closeParameters();
     void projectBrowser.open(selected);
 }
 
@@ -256,6 +299,7 @@ function selectItem(id) {
 
 function applyAssemblyPresentation() {
     if (!modelError) model?.setPresentation(hiddenItems, selectedItem);
+    updateParameterOverlay();
     updateAssemblyControls();
     updateMeasurement();
 }
@@ -345,14 +389,190 @@ function setSheet(svg) {
     }
 }
 
+function setParameters(parameters) {
+    const serialized = JSON.stringify(parameters);
+    if (serialized === loadedParameters) return;
+
+    loadedParameters = serialized;
+    if (!parameters.length) closeParameters();
+    parametersOpen.hidden = parameters.length === 0;
+    if (!parameters.some(parameter => parameter.name === selectedParameter)) selectedParameter = null;
+
+    const focused = document.activeElement?.dataset.parameter;
+    parameterButtons.clear();
+    const rows = parameters.map(parameter => {
+        const row = document.createElement('tr');
+        const name = document.createElement('th');
+        name.scope = 'row';
+        const filter = document.createElement('button');
+        filter.type = 'button';
+        filter.className = 'parameter-name';
+        filter.dataset.parameter = parameter.name;
+        filter.textContent = parameter.name;
+        filter.addEventListener('click', () => selectParameter(selectedParameter === parameter.name ? null : parameter.name));
+        parameterButtons.set(parameter.name, filter);
+        name.append(filter);
+        const value = document.createElement('td');
+        value.className = 'parameter-value';
+        value.textContent = String(parameter.value);
+        const definition = document.createElement('td');
+        definition.className = 'parameter-definition';
+        if (typeof parameter.definition === 'number') {
+            definition.textContent = 'Literal';
+        } else {
+            const formula = document.createElement('code');
+            formula.textContent = parameterFormula(parameter.definition);
+            definition.append(formula);
+        }
+        row.append(name, value, definition);
+        return row;
+    });
+    parameterRows.replaceChildren(...rows);
+    parameterButtons.get(focused)?.focus({ preventScroll: true });
+}
+
+function closeParameters() {
+    if (parameterOverlayOpen) parametersPopover.hidePopover();
+}
+
+function selectParameter(name) {
+    selectedParameter = name;
+    updateParameterOverlay();
+}
+
+function updateParameterOverlay() {
+    const driven = new Set();
+    const faces = new Map();
+    const dimensions = new Map();
+    let mappedParts = 0;
+    if (parameterOverlayOpen) {
+        const parts = isAssembly ? assemblyItems.filter(item => item.mesh) : [{
+            id: null,
+            parameter_dependencies: standaloneDependencies,
+            parameter_geometry: standaloneParameterGeometry,
+        }];
+        const matches = name => selectedParameter === null || name === selectedParameter;
+        for (const part of parts) {
+            if (hiddenItems.has(part.id)) continue;
+
+            const matching = (part.parameter_geometry ?? []).filter(entry => matches(entry.name));
+            if (matching.length || (part.parameter_dependencies ?? []).some(matches)) driven.add(part.id);
+
+            const indices = new Set();
+            let hasDimension = false;
+            for (const entry of matching) {
+                for (const index of entry.triangles ?? []) indices.add(index);
+                for (const dimension of entry.dimensions ?? []) {
+                    const endpoints = [JSON.stringify(dimension.from_mm), JSON.stringify(dimension.to_mm)].sort();
+                    const key = JSON.stringify([dimension.kind, dimension.axis, dimension.value_mm, ...endpoints]);
+                    if (!dimensions.has(key)) dimensions.set(key, dimension);
+                    hasDimension = true;
+                }
+            }
+            if (indices.size) faces.set(part.id, indices);
+            if (indices.size || hasDimension) mappedParts++;
+        }
+    }
+
+    parameterDimensions = [...dimensions.values()];
+    const redrawn = !modelError && model?.setParameterFaces(faces);
+    if (!redrawn) paintParameterDimensions();
+
+    for (const { label, partIds } of assemblyRows.values()) {
+        label.dataset.parameterDriven = String(partIds.some(id => driven.has(id)));
+    }
+    const message = driven.size === 1 ? '1 driven part' : driven.size + ' driven parts';
+    const geometry = mappedParts ? '' : ' · No mapped geometry';
+    parameterHighlightStatus.textContent = driven.size ? message + geometry : 'No visible driven parts';
+    parameterShowAll.disabled = selectedParameter === null;
+    for (const [name, button] of parameterButtons) button.setAttribute('aria-pressed', String(name === selectedParameter));
+}
+
+function paintParameterDimensions() {
+    if (!parameterOverlayOpen || !model || modelError || !parameterDimensions.length) {
+        if (!parameterDimensionOverlay.hasAttribute('hidden')) {
+            parameterDimensionOverlay.replaceChildren();
+            parameterDimensionOverlay.toggleAttribute('hidden', true);
+        }
+        return;
+    }
+
+    const projection = model.overlayProjection();
+    const { projectDetail, projectSegment, isVisible } = projection;
+    const visible = point => isVisible(projectDetail(point), annotationDepthToleranceMm);
+    const labels = [];
+    const graphics = [];
+    const shownCoordinates = [];
+    for (const dimension of parameterDimensions) {
+        const { from_mm: from, to_mm: to } = dimension;
+        const coordinate = dimension.kind === 'coordinate';
+        const referenceVisible = visible(to);
+        if (coordinate && !referenceVisible) continue;
+
+        const datumVisible = visible(from);
+        if (!datumVisible && !referenceVisible) {
+            const segment = projectSegment(from, to);
+            if (!segment) continue;
+
+            const fraction = (segment.fromT + segment.toT) / 2;
+            const midpoint = from.map((value, axis) => value + (to[axis] - value) * fraction);
+            if (!visible(midpoint)) continue;
+        }
+
+        let tipOnly = false;
+        if (coordinate) {
+            if (shownCoordinates.some(other => sameCoordinatePlane(dimension, other))) continue;
+
+            shownCoordinates.push(dimension);
+            const midpoint = from.map((value, axis) => (value + to[axis]) / 2);
+            tipOnly = !datumVisible || !visible(midpoint);
+        }
+        const options = { labels, skipOverlappingLabels: selectedParameter === null, tipOnly };
+        graphics.push(...dimensionGraphics(dimension, projection, options));
+    }
+    for (const { text, x, y } of labels) graphics.push(valueLabel(text, x, y));
+    parameterDimensionOverlay.replaceChildren(...graphics);
+    parameterDimensionOverlay.toggleAttribute('hidden', !graphics.length);
+}
+
+function sameCoordinatePlane(a, b) {
+    if (a.axis !== b.axis || a.value_mm !== b.value_mm) return false;
+
+    const vector = a.to_mm.map((value, axis) => value - a.from_mm[axis]);
+    const sameDirection = vector.every((value, axis) => Math.abs(value - (b.to_mm[axis] - b.from_mm[axis])) < 1e-6);
+    if (!sameDirection) return false;
+
+    const separation = vector.reduce((sum, value, axis) => sum + value * (a.to_mm[axis] - b.to_mm[axis]), 0);
+    return Math.abs(separation) < Math.hypot(...vector) * 1e-6;
+}
+
+function parameterFormula(definition, nested = false) {
+    if (typeof definition === 'number') {
+        return nested && definition < 0 ? '(' + definition + ')' : String(definition);
+    }
+    if (typeof definition?.param === 'string') return definition.param;
+    if (!Array.isArray(definition?.expr)) return '—';
+
+    const [operator, left, right] = definition.expr;
+    const symbol = parameterOperators[operator];
+    if (!symbol || !Object.hasOwn(parameterOperators, operator)) return '—';
+
+    const formula = parameterFormula(left, true) + ' ' + symbol + ' ' + parameterFormula(right, true);
+    return nested ? '(' + formula + ')' : formula;
+}
+
 function clearPart(message) {
     shown = null;
     loaded = null;
+    loadedModel = null;
+    standaloneDependencies = [];
+    standaloneParameterGeometry = [];
     drawingSvg = null;
     partInfo.textContent = '';
     partInfo.title = '';
     drawingOpen.disabled = true;
     drawingOpen.hidden = false;
+    setParameters([]);
     setAssemblyItems(null, true);
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
 
@@ -384,18 +604,29 @@ async function refresh() {
         const data = await response.text();
         if (controller.signal.aborted) return;
 
-        const part = JSON.parse(data);
+        const { parameters = [], ...part } = JSON.parse(data);
         if (!response.ok) throw new Error(part.error || 'Could not read the saved part.');
         if (shown === selected && loaded === data) return;
 
+        setParameters(parameters);
         const changedWorkspace = shown !== selected;
+        const modelData = JSON.stringify(part);
+        loaded = data;
+        if (!changedWorkspace && loadedModel === modelData) {
+            updateParameterOverlay();
+            return;
+        }
+
+        loadedModel = modelData;
         if (changedWorkspace && drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
+        if (changedWorkspace) closeParameters();
 
         shown = selected;
-        loaded = data;
         viewRevision += 1;
         partInfo.textContent = part.name + ' · ' + part.size_mm.join(' × ') + ' mm';
         partInfo.title = partInfo.textContent;
+        standaloneDependencies = part.mesh ? (part.parameter_dependencies ?? []) : [];
+        standaloneParameterGeometry = part.mesh ? (part.parameter_geometry ?? []) : [];
         setAssemblyItems(part.assembly_items, changedWorkspace, part.assembly_tree);
 
         if (!modelError) {
@@ -422,6 +653,7 @@ async function refresh() {
         drawingOpen.hidden = Boolean(part.assembly_items);
         if (drawingPopover.matches(':popover-open')) setSheet(drawingSvg);
 
+        updateParameterOverlay();
         enableCamera(!modelError);
         updateMeasurement();
         showStatus(modelError);

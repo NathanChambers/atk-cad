@@ -56,11 +56,12 @@ const angles = {
 const depthCellSize = 48;
 
 export class ModelView {
-    constructor(canvas, orbitChanged, itemPicked) {
+    constructor(canvas, orbitChanged, itemPicked, parameterViewChanged) {
         const gl = canvas.getContext('webgl', { alpha: true, antialias: true });
         if (!gl) throw new Error('WebGL is unavailable in this browser.');
 
         this.canvas = canvas;
+        this.parameterViewChanged = parameterViewChanged;
         this.gl = gl;
         this.shader = linkProgram(gl);
         this.faceBuffer = gl.createBuffer();
@@ -74,6 +75,7 @@ export class ModelView {
         this.items = [];
         this.measurement = null;
         this.hiddenItems = new Set();
+        this.parameterFaces = new Map();
         this.selectedItem = null;
         this.bounds = { center: [0, 0, 0], extent: 1 };
         this.depthIndex = null;
@@ -119,6 +121,17 @@ export class ModelView {
         this.uploadMeshes();
     }
 
+    setParameterFaces(faces) {
+        if (faces.size === this.parameterFaces.size && [...faces].every(([id, indices]) => {
+            const current = this.parameterFaces.get(id);
+            return current?.size === indices.size && [...indices].every(index => current.has(index));
+        })) return false;
+
+        this.parameterFaces = faces;
+        this.uploadMeshes();
+        return true;
+    }
+
     uploadMeshes() {
         const faces = [];
         const edges = [];
@@ -129,12 +142,15 @@ export class ModelView {
             const primaryColor = primaryCount < mesh.triangles.length ? [0.34, 0.72, 0.59] : [0.45, 0.75, 0.88];
             const componentColor = [0.76, 0.79, 0.83];
             const selectedColor = [0.99, 0.73, 0.39];
+            const parameterColor = [0.77, 0.55, 1];
             const isSelected = id !== null && matchesPlacement(id, this.selectedItem);
+            const parameterFaces = this.parameterFaces.get(id);
             for (const [index, triangle] of mesh.triangles.entries()) {
                 const [a, b, c] = triangle.map(index => vertices[index]);
                 const normal = triangleNormal(a, b, c);
                 const bodyColor = index < primaryCount ? primaryColor : componentColor;
-                const color = isSelected ? selectedColor : bodyColor;
+                let color = isSelected ? selectedColor : bodyColor;
+                if (parameterFaces?.has(index)) color = color.map((channel, axis) => channel * 0.62 + parameterColor[axis] * 0.38);
                 for (const vertex of [a, b, c]) faces.push(...vertex, ...normal, ...color);
             }
 
@@ -165,24 +181,26 @@ export class ModelView {
     }
 
     overlayProjection() {
-        const { rect, projectLocal, perspective } = this.viewportProjection();
+        const { rect, projectLocal, projectLocalSegment, perspective } = this.viewportProjection();
         const projectDetail = point => projectLocal(this.normalizedPoint(point));
         const project = point => {
             const detail = projectDetail(point);
             return detail && [detail.x, detail.y];
         };
-        const tolerance = Math.min(0.01 / this.bounds.extent, 0.001);
-        const isVisible = detail => {
+        const projectSegment = (from, to) => projectLocalSegment(this.normalizedPoint(from), this.normalizedPoint(to));
+        const { extent } = this.bounds;
+        const isVisible = (detail, toleranceMm = 0.01) => {
             if (!detail || !insideViewport(detail.x, detail.y, rect)) return false;
 
             const nearest = this.surfaceAt(detail.x, detail.y, rect, projectLocal);
             if (!nearest) return true;
 
             // Compare in camera space so the tolerance is independent of perspective magnification.
+            const tolerance = Math.min(toleranceMm / extent, 0.001);
             const distance = perspective ? (1 / detail.depth - 1 / nearest.depth) / perspective : nearest.depth - detail.depth;
             return distance <= tolerance;
         };
-        return { rect, project, projectDetail, isVisible };
+        return { rect, project, projectDetail, projectSegment, isVisible };
     }
 
     viewportProjection() {
@@ -191,19 +209,43 @@ export class ModelView {
         const perspective = this.perspectiveStrength();
         const target = this.target;
         const halfExtent = this.viewExtent(Math.min(rect.width, rect.height)) / 2;
-        const projectLocal = local => {
+        const halfWidth = rect.width / 2;
+        const halfHeight = rect.height / 2;
+        const clipPosition = local => {
             const relative = local.map((value, axis) => value - target[axis]);
             const forward = dot(relative, eye);
             const w = 1 - forward * perspective;
+            const x = dot(relative, right) * halfExtent;
+            const y = -dot(relative, up) * halfExtent;
+            const z = perspective ? w - perspective : -dot(local, eye) * 0.5;
+            return { x, y, z, w, forward };
+        };
+        const screenPoint = ({ x, y, w }) => [halfWidth + x / w, halfHeight + y / w];
+        const projectLocal = local => {
+            const position = clipPosition(local);
+            const { w, forward } = position;
             if (perspective && w < perspective / 2) return null;
 
-            const scale = halfExtent / w;
-            const x = rect.width / 2 + dot(relative, right) * scale;
-            const y = rect.height / 2 - dot(relative, up) * scale;
+            const [x, y] = screenPoint(position);
             // Reciprocal clip W, like device depth, interpolates linearly in screen space.
             return { x, y, w, depth: perspective ? 1 / w : forward };
         };
-        return { rect, projectLocal, perspective };
+        const projectLocalSegment = (from, to) => {
+            if (halfWidth <= 0 || halfHeight <= 0) return null;
+
+            const first = clipPosition(from);
+            const last = clipPosition(to);
+            const range = clipSegmentRange(first, last, halfWidth, halfHeight);
+            if (!range) return null;
+
+            const [fromT, toT] = range;
+            const screenAt = factor => {
+                const projected = screenPoint(interpolateClipPosition(first, last, factor));
+                return projected.map((value, axis) => Math.max(0, Math.min(axis ? rect.height : rect.width, value)));
+            };
+            return { from: screenAt(fromT), to: screenAt(toT), fromClipped: fromT > 0, toClipped: toT < 1, fromT, toT };
+        };
+        return { rect, projectLocal, projectLocalSegment, perspective };
     }
 
     framePart(id) {
@@ -411,6 +453,7 @@ export class ModelView {
         gl.viewport(0, 0, width, height);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         this.measurement?.cameraChanged();
+        this.parameterViewChanged?.();
         if (this.faceCount === 0) return;
 
         const extent = this.viewExtent(Math.min(width, height));
@@ -469,6 +512,33 @@ function meshBounds(items) {
 
 function insideViewport(x, y, rect) {
     return x >= 0 && y >= 0 && x < rect.width && y < rect.height;
+}
+
+function clipSegmentRange(first, last, halfWidth, halfHeight) {
+    // Clip homogeneous coordinates before dividing by W, matching the shader's six clip planes.
+    const distances = ({ x, y, z, w }) => [halfWidth * w + x, halfWidth * w - x, halfHeight * w + y, halfHeight * w - y, w + z, w - z];
+    const from = distances(first);
+    const to = distances(last);
+    let start = 0;
+    let end = 1;
+    for (let plane = 0; plane < from.length; plane += 1) {
+        const a = from[plane];
+        const b = to[plane];
+        if (a < 0 && b < 0) return null;
+
+        if (a < 0) start = Math.max(start, a / (a - b));
+        else if (b < 0) end = Math.min(end, a / (a - b));
+        if (start >= end) return null;
+    }
+    return [start, end];
+}
+
+function interpolateClipPosition(first, last, factor) {
+    if (factor === 0) return first;
+    if (factor === 1) return last;
+
+    const at = axis => first[axis] + (last[axis] - first[axis]) * factor;
+    return { x: at('x'), y: at('y'), w: at('w') };
 }
 
 function triangleDepth(x, y, a, b, c) {

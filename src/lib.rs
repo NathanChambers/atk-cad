@@ -6,6 +6,7 @@ mod library;
 mod mcp;
 mod measurement;
 mod model;
+mod parameters;
 mod preview;
 mod query;
 mod recording;

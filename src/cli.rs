@@ -1,9 +1,11 @@
 use crate::assembly::{Assembly, AssemblyInput};
 use crate::model::{Part, PartInput};
+use crate::parameters::{self, Parameters};
 use crate::solid::{SolidInput, SolidModel};
 use crate::storage::{
-    ASSEMBLY_VERSION, Model, SOLID_VERSION, document_version, folder_document, list_sessions,
-    load_model, load_part, normalize_folder, open_project, session_dir,
+    ASSEMBLY_VERSION, Model, PARAMETRIC_SOLID_VERSION, SOLID_VERSION, document_version,
+    folder_document, list_sessions, load_model, load_model_and_recipe, load_model_with_parameters,
+    load_parametric_recipe, load_part, normalize_folder, open_project, session_dir,
 };
 use crate::{drawing, fastener, library, mcp, measurement, query, recording, step, workspace};
 use serde::Deserialize;
@@ -32,8 +34,12 @@ enum Command {
         part: PartInput,
     },
     SetSolid {
-        solid: SolidInput,
+        solid: Value,
     },
+    SetParameters {
+        parameters: serde_json::Map<String, Value>,
+    },
+    ListParameters,
     SetAssembly {
         assembly: AssemblyInput,
     },
@@ -320,12 +326,13 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             save_model(directory, &model_path, &document)?;
             Ok(inspect(&part))
         }
-        Command::SetSolid { solid } => {
-            let solid = SolidModel::new(solid)?;
-            let document = json!({"version":SOLID_VERSION,"solid":solid.input});
-            let _lock = workspace::lock(project_directory(directory)?)?;
-            save_model(directory, &model_path, &document)?;
-            Ok(solid.inspect())
+        Command::SetSolid { solid } => save_solid(directory, &model_path, solid),
+        Command::ListParameters => {
+            let parameters = Parameters::load(project_directory(directory)?)?;
+            Ok(json!({"parameters":parameter_values(&parameters)}))
+        }
+        Command::SetParameters { parameters } => {
+            set_parameters(project_directory(directory)?, parameters)
         }
         Command::SetAssembly { assembly } => {
             let assembly = Assembly::new(assembly)?;
@@ -336,10 +343,10 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             save_model(directory, &model_path, &document)?;
             Ok(assembly.inspect())
         }
-        Command::Inspect => match load_model(&model_path)? {
-            Model::Part(part) => Ok(inspect(&part)),
-            Model::Solid(solid) => Ok(solid.inspect()),
-            Model::Assembly(assembly) => Ok(assembly.inspect()),
+        Command::Inspect => match load_model_and_recipe(&model_path)? {
+            (Model::Part(part), _) => Ok(inspect(&part)),
+            (Model::Solid(solid), recipe) => Ok(inspect_solid(&solid, recipe)),
+            (Model::Assembly(assembly), _) => Ok(assembly.inspect()),
         },
         Command::ListElements => Ok(query::list(&load_part(&model_path)?)),
         Command::InspectElement { id } => query::inspect(&load_part(&model_path)?, &id),
@@ -388,13 +395,14 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             )
         }
         Command::CheckInterference { other_session } => {
-            let Model::Solid(solid) = load_model(&model_path)? else {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let Model::Solid(solid) = load_model_with_parameters(&model_path, &parameters)? else {
                 return Err("Interference checks start from a constructed solid".into());
             };
 
-            let project = project_directory(directory)?;
             let other = session_dir(project, &other_session)?.join("part.json");
-            match load_model(&other)? {
+            match load_model_with_parameters(&other, &parameters)? {
                 Model::Part(part) => solid.interference_with_part(&part),
                 Model::Solid(other) => solid.interference_with_solid(&other),
                 Model::Assembly(_) => {
@@ -433,6 +441,85 @@ fn project_directory(directory: &Path) -> Result<&Path, String> {
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| "Invalid session directory".into())
+}
+
+pub(crate) fn parameter_values(parameters: &Parameters) -> Value {
+    let entries: Vec<_> = parameters
+        .values()
+        .iter()
+        .map(|(name, value)| {
+            json!({"name":name,"value":value,"definition":parameters.definitions()[name]})
+        })
+        .collect();
+    json!(entries)
+}
+
+fn set_parameters(
+    project: &Path,
+    updates: serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    if updates.is_empty() {
+        return Err("Supply at least one parameter definition".into());
+    }
+
+    let _lock = workspace::lock(project)?;
+    let current = Parameters::load(project)?;
+    let mut definitions = current.definitions().clone();
+    definitions.extend(updates);
+    let candidate = Parameters::new(Value::Object(definitions))?;
+
+    let mut validated_sessions = Vec::new();
+    for session in list_sessions(project) {
+        let path = session_dir(project, &session)?.join("part.json");
+        let Some(recipe) = load_parametric_recipe(&path)? else {
+            continue;
+        };
+
+        candidate
+            .resolve(&recipe)
+            .and_then(build_solid)
+            .map_err(|error| {
+                format!("Parameter update would invalidate session '{session}': {error}")
+            })?;
+        validated_sessions.push(session);
+    }
+
+    let document = json!({"version":1,"parameters":candidate.definitions()});
+    let content = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    replace_file(&parameters::document_path(project), &format!("{content}\n"))?;
+    Ok(json!({"parameters":parameter_values(&candidate),"validated_sessions":validated_sessions}))
+}
+
+fn save_solid(directory: &Path, path: &Path, recipe: Value) -> Result<Value, String> {
+    let project = project_directory(directory)?;
+    let _lock = workspace::lock(project)?;
+    if parameters::contains_expressions(&recipe) {
+        let parameters = Parameters::load(project)?;
+        let resolved = parameters.resolve(&recipe)?;
+        let solid = build_solid(resolved)?;
+        let document = json!({"version":PARAMETRIC_SOLID_VERSION,"solid":recipe});
+        save_model(directory, path, &document)?;
+        return Ok(inspect_solid(&solid, Some(recipe)));
+    }
+
+    let solid = build_solid(recipe)?;
+    let document = json!({"version":SOLID_VERSION,"solid":solid.input});
+    save_model(directory, path, &document)?;
+    Ok(solid.inspect())
+}
+
+fn build_solid(value: Value) -> Result<SolidModel, String> {
+    let input: SolidInput = serde_json::from_value(value)
+        .map_err(|error| format!("Invalid solid construction: {error}"))?;
+    SolidModel::new(input)
+}
+
+fn inspect_solid(solid: &SolidModel, recipe: Option<Value>) -> Value {
+    let mut result = solid.inspect();
+    if let Some(recipe) = recipe {
+        result["recipe"] = recipe;
+    }
+    result
 }
 
 fn save_model(directory: &Path, path: &Path, document: &Value) -> Result<(), String> {

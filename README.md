@@ -70,6 +70,8 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `export_step` | Optional `output_path` | Writes the source part as STEP AP214. The default filename is `part.step`. |
 | `export_drawing` | Optional `output_path` | Writes an SVG with third-angle views and dimensions for the base extrusion. The default filename is `drawing.svg`. |
 | `set_solid` | `solid.name`, `solid.base`, `solid.operations` | Saves an editable construction with one closed shell. |
+| `list_parameters` | | Lists project parameter definitions and their resolved values. |
+| `set_parameters` | `parameters` | Adds or updates shared project parameters and validates the dependent solids before saving. |
 | `set_assembly` | `assembly.name`, `assembly.items` | Saves references and placements for parts in the same project. |
 | `check_interference` | `other_session` | Compares the current constructed solid with another session from the same project, in the shared XYZ datum. |
 | `list_fasteners` | | Lists embedded metric fastener sizes by standard. |
@@ -136,6 +138,27 @@ For a constructed solid, give a cylinder operation a stable `id` to keep its fea
 ```
 
 ## Build and check a solid
+
+### Share dimensions across solids
+
+Use `set_parameters` to add or change project-wide values. Definitions can be numbers, references, or arithmetic. For example, define the lid seat and thickness once, then derive the lid's top:
+
+```json
+{
+  "command": "set_parameters",
+  "parameters": {
+    "lid_seat_z_mm": 19.6,
+    "lid_thickness_mm": 2.4,
+    "lid_top_z_mm": { "expr": ["+", { "param": "lid_seat_z_mm" }, { "param": "lid_thickness_mm" }] }
+  }
+}
+```
+
+In `set_solid`, use `{"param":"lid_seat_z_mm"}` in a numeric field such as the tray's top Z or the lid's bottom Z. Expressions support binary `+`, `-`, `*`, and `/` and can be nested. Supply a partial map to change just one definition. atk-cad regenerates the active constructed solids against the proposed values before saving the update.
+
+Open **Parameters** in the viewer header to read values and formulas. Select a parameter to find the parts that use it directly or through a formula. For supported box dimensions, the viewer highlights the geometry the annotation refers to. A direct face coordinate is shown relative to the part datum, and a thickness spans the two faces. Use CLI or MCP to change values. `inspect` returns evaluated dimensions and the authored `recipe` for an expression-backed solid. Existing numeric solids and assembly placements use their saved numbers.
+
+### Construct a solid
 
 Use `set_solid` with a starting primitive and an ordered list of `add` and `subtract` operations. Boxes accept `min_mm` and `max_mm` XYZ coordinates and an optional `radius_mm` for rounded XY corners. Cylinders accept `center_mm: [x, y]`, `diameter_mm`, and `z_mm: [bottom, top]`.
 

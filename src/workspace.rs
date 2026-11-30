@@ -95,6 +95,12 @@ pub(crate) fn restore(project: &Path, directory: &Path) -> Result<Value, String>
         assembly
             .validate_references(project, &destination)
             .map_err(|error| format!("Restore workspace '{session}': {error}"))?;
+    } else {
+        let path = source.join("part.json");
+        if storage::load_parametric_recipe(&path)?.is_some() {
+            storage::load_model(&path)
+                .map_err(|error| format!("Restore workspace '{session}': {error}"))?;
+        }
     }
 
     fs::rename(&source, &destination)

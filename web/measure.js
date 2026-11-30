@@ -1,7 +1,10 @@
 const measurementFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6, useGrouping: false });
 const distanceFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3, useGrouping: false });
 const offsetFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3, useGrouping: false, signDisplay: 'exceptZero' });
+const coordinateFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6, useGrouping: false, signDisplay: 'exceptZero' });
 const svgNamespace = 'http://www.w3.org/2000/svg';
+const annotationOffset = [0, -13];
+export const annotationDepthToleranceMm = 0.04;
 const perpendicularSnapRadius = 12;
 const snapGlyphs = {
     center: 'M-7 0H7M0-7V7M4 0A4 4 0 1 1-4 0A4 4 0 1 1 4 0',
@@ -417,8 +420,14 @@ export class MeasurementOverlay {
         }
 
         projection ??= this.model.overlayProjection();
-        const project = point => projection.project(this.worldPoint(point));
-        const graphics = this.mode === 'distance' ? this.paintDistance(project, projection.rect) : this.paintInspection(project, projection.rect);
+        const partProjection = {
+            rect: projection.rect,
+            isVisible: projection.isVisible,
+            project: point => projection.project(this.worldPoint(point)),
+            projectDetail: point => projection.projectDetail(this.worldPoint(point)),
+            projectSegment: (from, to) => projection.projectSegment(this.worldPoint(from), this.worldPoint(to)),
+        };
+        const graphics = this.mode === 'distance' ? this.paintDistance(partProjection) : this.paintInspection(partProjection);
         for (const hint of this.snapHints) graphics.push(snapGlyph(hint, [hint.detail.x, hint.detail.y], 'hint'));
         if (this.hover) {
             const trace = snapTrace(this.hover);
@@ -430,16 +439,16 @@ export class MeasurementOverlay {
         this.overlay.replaceChildren(...graphics);
     }
 
-    paintDistance(project, rect) {
+    paintDistance(projection) {
         const graphics = [];
         const dimension = this.distanceDimension();
-        if (dimension) graphics.push(...dimensionGraphics(dimension, project, rect, !this.distanceEnd));
+        if (dimension) graphics.push(...dimensionGraphics(dimension, projection, { preview: !this.distanceEnd }));
 
         const target = this.distanceEnd ?? this.hover;
         for (const snap of [this.distanceStart, this.distanceEnd]) {
             if (!snap) continue;
 
-            const point = project(snap.point_mm);
+            const point = visibleSnapPoint(snap, projection);
             if (!point) continue;
 
             const showsStartAngle = snap === this.distanceStart && target?.rightAngle === 'start';
@@ -449,7 +458,7 @@ export class MeasurementOverlay {
         return graphics;
     }
 
-    paintInspection(project, rect) {
+    paintInspection(projection) {
         const marks = new Map();
         for (const [feature, { dimension }] of this.inspected) {
             if (this.inspected.size === 1) {
@@ -466,28 +475,25 @@ export class MeasurementOverlay {
 
         const graphics = [];
         for (const [feature, style] of marks) {
-            const outlines = projectedOutlines(feature, project);
+            const outlines = projectedOutlines(feature, projection);
             for (const outline of outlines) {
-                if (outline.length < 2 || outline.some(point => !point)) continue;
-
                 const points = outline.map(point => point.join(',')).join(' ');
                 const outlineStyle = feature.pickable === false ? 'measure-bounds' : style;
-                if (style !== 'measure-reference' && feature.pickable !== false) graphics.push(svg('polyline', 'measure-backing', { points }));
                 graphics.push(svg('polyline', outlineStyle, { points }));
             }
         }
         const labels = [];
         for (const { dimension, snap } of this.inspected.values()) {
-            if (dimension) graphics.push(...dimensionGraphics(dimension, project, rect, false, labels));
+            if (dimension) graphics.push(...dimensionGraphics(dimension, projection, { labels }));
             if (!snap) continue;
 
-            const point = project(snap.point_mm);
-            if (!point) continue;
+            const point = visibleSnapPoint(snap, projection);
+            if (point) graphics.push(snapGlyph(snap, point, 'pinned'));
 
-            graphics.push(snapGlyph(snap, point, 'pinned'));
-            if (!dimension && snap.kind === 'corner') {
+            const anchor = point ?? projection.project(snap.point_mm);
+            if (!dimension && anchor && snap.kind === 'corner') {
                 const coordinates = snap.point_mm.map(value => distanceFormat.format(value));
-                placeInspectionLabel('(' + coordinates.join(', ') + ') mm', point, [0, -17], rect, labels);
+                placeAnnotationLabel('(' + coordinates.join(', ') + ') mm', anchor, projection.rect, labels);
             }
         }
         for (const { text, x, y } of labels) {
@@ -543,6 +549,10 @@ function formatDimension(dimension) {
         const prefix = dimension.approximate ? '≈ ' : '';
         return prefix + distanceFormat.format(dimension.value_mm) + ' mm';
     }
+    if (dimension.kind === 'coordinate') {
+        const axis = dimension.axis ? 'Part ' + dimension.axis + ' ' : '';
+        return axis + coordinateFormat.format(dimension.value_mm) + ' mm';
+    }
 
     const value = formatMeasurement(dimension.value_mm);
     if (dimension.kind === 'diameter') return 'Ø ' + value;
@@ -550,12 +560,68 @@ function formatDimension(dimension) {
     return value;
 }
 
-function projectedOutlines(feature, project) {
-    if (feature.outlines_mm?.length) return feature.outlines_mm.map(outline => outline.map(project));
+function projectedOutlines(feature, projection) {
+    const outline = feature.outline_mm;
+    const closedOutline = feature.kind === 'hole' && outline.length ? [...outline, outline[0]] : outline;
+    const source = feature.outlines_mm?.length ? feature.outlines_mm : [closedOutline];
+    const runs = [];
+    for (const points of source) {
+        let run = null;
+        for (let index = 1; index < points.length; index++) {
+            const from = points[index - 1];
+            const to = points[index];
+            const segment = projection.projectSegment(from, to);
+            const visible = segment && (feature.pickable === false ? [segment] : visibleOutlineSegments(from, to, segment, projection));
+            if (!visible?.length) {
+                run = null;
+                continue;
+            }
 
-    const outline = feature.outline_mm.map(project);
-    if (feature.kind === 'hole' && outline.length) outline.push(outline[0]);
-    return [outline];
+            for (const span of visible) {
+                const tail = run?.at(-1);
+                if (tail && Math.hypot(tail[0] - span.from[0], tail[1] - span.from[1]) < 0.1) {
+                    run.push(span.to);
+                } else {
+                    run = [span.from, span.to];
+                    runs.push(run);
+                }
+            }
+        }
+    }
+    return runs;
+}
+
+function visibleOutlineSegments(from, to, segment, projection) {
+    const { fromT = 0, toT = 1 } = segment;
+    const length = Math.hypot(segment.to[0] - segment.from[0], segment.to[1] - segment.from[1]);
+    const steps = Math.max(1, Math.min(12, Math.ceil(length / 18)));
+    const pointAt = step => interpolate(from, to, fromT + (toT - fromT) * step / steps);
+    const spans = [];
+    let start = null;
+    for (let step = 0; step <= steps; step++) {
+        const visible = step < steps && annotationVisible(pointAt(step + 0.5), projection);
+        if (visible && start === null) start = step;
+        if (visible || start === null) continue;
+
+        const first = start === 0 ? segment.from : projection.project(pointAt(start));
+        const last = step === steps ? segment.to : projection.project(pointAt(step));
+        if (first && last) spans.push({ from: first, to: last });
+        start = null;
+    }
+    return spans;
+}
+
+function annotationVisible(point, projection) {
+    const detail = projection.projectDetail(point);
+    return projection.isVisible(detail, annotationDepthToleranceMm);
+}
+
+function visibleSnapPoint(snap, projection) {
+    const detail = projection.projectDetail(snap.point_mm);
+    const candidate = { ...snap, detail };
+    if (!visibleCandidate(candidate, projection, projection.projectDetail, annotationDepthToleranceMm)) return null;
+
+    return [detail.x, detail.y];
 }
 
 function interpolate(a, b, t) {
@@ -628,12 +694,12 @@ function nearbyScreenPoint(a, b) {
     return Math.hypot(a.detail.x - b.detail.x, a.detail.y - b.detail.y) < 4;
 }
 
-function visibleCandidate(candidate, projection, project) {
-    if (!projection.isVisible(candidate.detail)) return false;
+function visibleCandidate(candidate, projection, project, toleranceMm) {
+    if (!projection.isVisible(candidate.detail, toleranceMm)) return false;
     if (!candidate.visibility_probe_mm) return true;
 
     const probe = project(candidate.visibility_probe_mm);
-    if (probe && projection.isVisible(probe)) return true;
+    if (probe && projection.isVisible(probe, toleranceMm)) return true;
 
     const [x, y, z] = candidate.point_mm;
     const [rimX, rimY] = candidate.visibility_probe_mm;
@@ -646,7 +712,7 @@ function visibleCandidate(candidate, projection, project) {
         if (Math.abs(sz - z) > 1e-5 || Math.abs(Math.hypot(sx - x, sy - y) - radius) > 1e-5) return false;
 
         const alternate = project(snap.point_mm);
-        return Boolean(alternate && projection.isVisible(alternate));
+        return Boolean(alternate && projection.isVisible(alternate, toleranceMm));
     });
 }
 
@@ -680,48 +746,66 @@ function snapTrace(snap) {
 function snapGlyph(snap, [x, y], state = 'active') {
     const path = { d: snapGlyphs[snap.kind] ?? 'M0-6L6 0 0 6-6 0Z' };
     const source = snap.feature.source === 'model_mesh' ? 'model_mesh' : 'native';
-    const glyph = svg('g', 'measure-snap', { transform: 'translate(' + x + ' ' + y + ')', 'data-snap-kind': snap.kind, 'data-snap-state': state, 'data-snap-source': source });
+    const glyph = svg('g', 'measure-snap', { transform: 'translate(' + x + ' ' + y + ') scale(.78)', 'data-snap-kind': snap.kind, 'data-snap-state': state, 'data-snap-source': source });
     glyph.append(svg('path', 'measure-snap-backing', path), svg('path', 'measure-snap-foreground', path));
     return glyph;
 }
 
-function dimensionGraphics(dimension, project, rect, preview = false, labels = null) {
-    const from = project(dimension.from_mm);
-    const to = project(dimension.to_mm);
-    if (!from || !to) return [];
+export function dimensionGraphics(dimension, projection, options = {}) {
+    const { preview = false, labels = null, skipOverlappingLabels = false, tipOnly = false } = options;
+    const { rect, project, projectSegment } = projection;
+    const { from_mm: fromPoint, to_mm: toPoint } = dimension;
+    const to = project(toPoint);
+    const from = tipOnly ? null : project(fromPoint);
+    const segment = tipOnly ? null : projectSegment(fromPoint, toPoint);
 
-    const dx = to[0] - from[0];
-    const dy = to[1] - from[1];
-    const length = Math.hypot(dx, dy);
+    const coordinate = dimension.kind === 'coordinate';
+    let anchor = [to, from].find(point => point && point[0] >= 0 && point[0] <= rect.width && point[1] >= 0 && point[1] <= rect.height);
+    if (segment && !coordinate) anchor = interpolate(segment.from, segment.to, 0.5);
+    if (!anchor) return [];
+
     const graphics = [];
-    if (length >= 4) {
-        const line = { x1: from[0], y1: from[1], x2: to[0], y2: to[1] };
-        graphics.push(svg('line', 'measure-backing', line), svg('line', preview ? 'measure-witness measure-witness-preview' : 'measure-witness', line));
-        for (const [cx, cy] of [from, to]) graphics.push(svg('circle', 'measure-endpoint', { cx, cy, r: 3 }));
+    const toVisible = Boolean(to && annotationVisible(toPoint, projection));
+    const fromVisible = Boolean(from && annotationVisible(fromPoint, projection));
+    if (segment) {
+        const { from: start, to: end, fromT = 0, toT = 1 } = segment;
+        const length = Math.hypot(end[0] - start[0], end[1] - start[1]);
+        if (length >= 1) {
+            const line = { x1: start[0], y1: start[1], x2: end[0], y2: end[1] };
+            const midpoint = interpolate(fromPoint, toPoint, (fromT + toT) / 2);
+            const endpointsVisible = (segment.fromClipped || fromVisible) && (segment.toClipped || toVisible);
+            const contextual = !endpointsVisible || !annotationVisible(midpoint, projection);
+            let style = 'measure-witness';
+            if (preview) style += ' measure-witness-preview';
+            if (coordinate) style += ' measure-coordinate-witness';
+            if (contextual) style += ' measure-witness-context';
+            else graphics.push(svg('line', 'measure-backing', line));
+            graphics.push(svg('line', style, line));
+        }
+    }
+    const markers = [{ projected: to, visible: toVisible, clipped: segment?.toClipped }];
+    if (!coordinate && !tipOnly) markers.push({ projected: from, visible: fromVisible, clipped: segment?.fromClipped });
+    for (const { projected, visible, clipped } of markers) {
+        if (!visible || clipped) continue;
+
+        const style = coordinate ? 'measure-endpoint measure-coordinate-tip' : 'measure-endpoint';
+        graphics.push(svg('circle', style, { cx: projected[0], cy: projected[1], r: coordinate ? 2.25 : 1.75 }));
     }
 
-    const direction = dx < 0 ? -1 : 1;
-    const anchor = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2];
-    const offset = length >= 4 ? [dy * 16 * direction / length, -dx * 16 * direction / length] : [0, -17];
-    const text = formatDimension(dimension);
-    if (labels) {
-        placeInspectionLabel(text, anchor, offset, rect, labels);
-        return graphics;
+    const positions = labels ?? [];
+    placeAnnotationLabel(formatDimension(dimension), anchor, rect, positions, skipOverlappingLabels);
+    if (!labels && positions.length) {
+        const [label] = positions;
+        graphics.push(valueLabel(label.text, label.x, label.y));
     }
-
-    const x = anchor[0] + offset[0];
-    const y = anchor[1] + offset[1];
-    if (length < 12 || x < 48 || x > rect.width - 48 || y < 18 || y > rect.height - 18) return graphics;
-
-    graphics.push(valueLabel(text, x, y));
     return graphics;
 }
 
-function placeInspectionLabel(text, [x, y], preferred, rect, labels) {
+function placeAnnotationLabel(text, [x, y], rect, labels, skipOverlaps) {
     if (x < 0 || x > rect.width || y < 0 || y > rect.height) return;
 
-    const halfWidth = Math.min(text.length * 4 + 5, rect.width / 2);
-    const offsets = [preferred, [0, -17], [0, 17], [halfWidth + 10, 0], [-halfWidth - 10, 0], [0, -36], [0, 36]];
+    const halfWidth = Math.min(text.length * 3.6 + 5, rect.width / 2);
+    const offsets = [annotationOffset, [0, 13], [halfWidth + 8, 0], [-halfWidth - 8, 0], [0, -29], [0, 29]];
     const positions = offsets.map(([dx, dy]) => ({
         text,
         x: Math.max(halfWidth, Math.min(rect.width - halfWidth, x + dx)),
@@ -729,12 +813,12 @@ function placeInspectionLabel(text, [x, y], preferred, rect, labels) {
         halfWidth,
     }));
     const available = positions.find(position => labels.every(label => {
-        return Math.abs(position.x - label.x) >= halfWidth + label.halfWidth || Math.abs(position.y - label.y) >= 17;
+        return Math.abs(position.x - label.x) >= halfWidth + label.halfWidth || Math.abs(position.y - label.y) >= 15;
     }));
-    labels.push(available ?? positions[0]);
+    if (available || !skipOverlaps) labels.push(available ?? positions[0]);
 }
 
-function valueLabel(text, x, y) {
+export function valueLabel(text, x, y) {
     const label = svg('text', 'measure-value', { x, y });
     label.textContent = text;
     return label;

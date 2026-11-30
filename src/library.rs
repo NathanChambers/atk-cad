@@ -1,3 +1,4 @@
+use crate::parameters::Parameters;
 use crate::preview;
 use crate::storage::{self, AssetDocument, Model};
 use crate::thumbnail;
@@ -115,11 +116,12 @@ impl ThumbnailCache {
         }
 
         let directory = storage::session_dir(project, session)?;
-        let model = storage::load_model(&directory.join("part.json"))?;
+        let parameters = Parameters::load(project)?;
+        let model = storage::load_model_with_parameters(&directory.join("part.json"), &parameters)?;
         let meshes = match model {
             Model::Part(part) => vec![preview::geometry(&part)?],
             Model::Solid(solid) => vec![solid.mesh().preview()],
-            Model::Assembly(assembly) => assembly.preview_meshes(project),
+            Model::Assembly(assembly) => assembly.preview_meshes(project, &parameters),
         };
         let bytes = thumbnail::render(&meshes)?;
         let png = Arc::from(bytes);

@@ -1,3 +1,4 @@
+use crate::parameters::Parameters;
 use crate::{cli, drawing, library, preview, storage};
 use serde::Deserialize;
 use serde_json::json;
@@ -507,18 +508,32 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         );
     }
 
-    let result = storage::load_model(&path).and_then(|model| match model {
+    let result = Parameters::load(project).and_then(|parameters| {
+        let model = storage::load_model_with_parameters(&path, &parameters)?;
+        let mut view = match model {
         storage::Model::Part(part) => {
             let mesh = preview::geometry(&part)?;
             let drawing = drawing::export(&part);
-            Ok(json!({"name":part.name(),"size_mm":part.size_mm(),"mesh":mesh,"drawing_svg":drawing}))
+            json!({"name":part.name(),"size_mm":part.size_mm(),"mesh":mesh,"drawing_svg":drawing})
         }
         storage::Model::Solid(solid) => {
             let mesh = solid.mesh().preview();
             let dimensions = solid.inspect();
-            Ok(json!({"name":solid.input.name,"size_mm":dimensions["size_mm"],"mesh":mesh,"drawing_svg":null}))
+            let parameter_geometry = solid.parameter_geometry(&mesh);
+            let mut preview = json!({"name":solid.input.name,"size_mm":dimensions["size_mm"],"mesh":mesh,"drawing_svg":null});
+            let dependencies = solid.parameter_dependencies();
+            if !dependencies.is_empty() {
+                preview["parameter_dependencies"] = json!(dependencies);
+            }
+            if !parameter_geometry.is_empty() {
+                preview["parameter_geometry"] = json!(parameter_geometry);
+            }
+            preview
         }
-        storage::Model::Assembly(assembly) => Ok(assembly.preview(project)),
+        storage::Model::Assembly(assembly) => assembly.preview(project, &parameters),
+        };
+        view["parameters"] = cli::parameter_values(&parameters);
+        Ok(view)
     });
 
     match result {
@@ -546,4 +561,255 @@ fn response_bytes(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8])
         body.len()
     )?;
     stream.write_all(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parameter_faces_follow_mesh_indices_and_dimensions_follow_world_placement() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project = std::env::temp_dir().join(format!(
+            "atk-cad-view-parameter-geometry-{}-{timestamp}",
+            std::process::id()
+        ));
+        let cad = project.join(".cad");
+        fs::create_dir_all(&cad).unwrap();
+        let parameters_path = cad.join("parameters.json");
+        let parameters = json!({"version":1,"parameters":{
+            "assembly_datum_initial_z_mm":24.6,
+            "seat_z_mm":{"param":"assembly_datum_initial_z_mm"},
+            "lid_thickness_mm":2.4, "lid_front_y_mm":-6,
+            "lip_top_z_mm":{"expr":["+",{"param":"seat_z_mm"},{"param":"lid_thickness_mm"}]},
+            "bore_diameter_mm":2.9
+        }});
+        let lid = json!({"version":5,"solid":{"name":"Raised lid",
+            "base":{"shape":"box","min_mm":[-4,{"param":"lid_front_y_mm"},{"param":"seat_z_mm"}],
+                "max_mm":[89,62,{"param":"lip_top_z_mm"}],"radius_mm":3},
+            "operations":[{"op":"subtract","tool":{"shape":"cylinder","center_mm":[20,20],
+                "diameter_mm":{"param":"bore_diameter_mm"},"z_mm":[23,28]}}]
+        }});
+        let tray = json!({"version":5,"solid":{"name":"Raised tray",
+            "base":{"shape":"box","min_mm":[-4,-6,-7.4],
+                "max_mm":[89,62,{"param":"seat_z_mm"}],"radius_mm":3},
+            "operations":[{"op":"subtract","tool":{"shape":"box","min_mm":[0,0,-5],"max_mm":[85,58,27]}}]
+        }});
+        let nested = json!({"version":4,"assembly":{"name":"Placed lid","items":[{
+            "id":"lid","session":"lid","translation_mm":[5,1,2],"rotation_deg":[0,0,90]
+        }]}});
+        let assembly = json!({"version":4,"assembly":{"name":"Nested lid","items":[{
+            "id":"nested","session":"nested","translation_mm":[0,8,4],"rotation_deg":[90,0,0]
+        }]}});
+        let mut files = vec![(parameters_path, parameters)];
+        for (session, document) in [
+            ("lid", lid),
+            ("tray", tray),
+            ("nested", nested),
+            ("assembly", assembly),
+        ] {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::create_dir(&directory).unwrap();
+            files.push((directory.join("part.json"), document));
+        }
+        for (path, document) in &files {
+            fs::write(path, document.to_string()).unwrap();
+        }
+
+        let request = |session| {
+            let (status, response) = view(&project, session);
+            assert_eq!(status, "200 OK");
+            serde_json::from_str::<Value>(&response).unwrap()
+        };
+        let parameter_geometry = |view: &Value, parameter: &str| {
+            view["parameter_geometry"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|geometry| geometry["name"] == parameter)
+                .cloned()
+        };
+        let api = request("lid");
+        let geometry = parameter_geometry(&api, "lid_thickness_mm").unwrap();
+        let faces_on_z = |view: &Value, expected_z: f64| -> Vec<_> {
+            let mesh = &view["mesh"];
+            mesh["triangles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, triangle)| {
+                    let heights = triangle.as_array().unwrap().iter().map(|vertex| {
+                        mesh["vertices"][vertex.as_u64().unwrap() as usize][2]
+                            .as_f64()
+                            .unwrap()
+                    });
+                    heights
+                        .map(|z| (z - expected_z).abs() < 1e-6)
+                        .all(|on_top| on_top)
+                        .then_some(index)
+                })
+                .collect()
+        };
+        let top = faces_on_z(&api, 27.0);
+        assert!(!top.is_empty());
+        assert!(top.len() < api["mesh"]["triangles"].as_array().unwrap().len());
+        assert_eq!(geometry["triangles"], json!(top));
+        let thickness = &geometry["dimensions"][0];
+        assert_eq!(thickness["kind"], "thickness");
+        assert_eq!(thickness["value_mm"], 2.4);
+        assert_eq!(thickness["from_mm"], json!([42.5, -6.0, 24.6]));
+        assert_eq!(thickness["to_mm"], json!([42.5, -6.0, 27.0]));
+
+        let seat = parameter_geometry(&api, "seat_z_mm").unwrap();
+        assert_eq!(seat["triangles"], json!(faces_on_z(&api, 24.6)));
+        assert_eq!(
+            seat["dimensions"],
+            json!([{"kind":"coordinate","axis":"Z","label":"Z coordinate",
+            "value_mm":24.6,"from_mm":[42.5,-6.0,0.0],"to_mm":[42.5,-6.0,24.6]}])
+        );
+
+        let lip = parameter_geometry(&api, "lip_top_z_mm").unwrap();
+        assert_eq!(lip["triangles"], json!(top));
+        assert_eq!(lip["dimensions"][0]["kind"], "coordinate");
+        assert_eq!(lip["dimensions"][0]["axis"], "Z");
+        assert_eq!(lip["dimensions"][0]["value_mm"], 27.0);
+
+        let front = parameter_geometry(&api, "lid_front_y_mm").unwrap();
+        assert_eq!(front["dimensions"][0]["kind"], "coordinate");
+        assert_eq!(front["dimensions"][0]["axis"], "Y");
+        assert_eq!(front["dimensions"][0]["value_mm"], -6.0);
+
+        let tray = request("tray");
+        let tray_seat = parameter_geometry(&tray, "seat_z_mm").unwrap();
+        assert_eq!(tray_seat["triangles"], json!(faces_on_z(&tray, 24.6)));
+        assert_eq!(tray_seat["dimensions"], seat["dimensions"]);
+
+        let translation = parameter_geometry(&api, "assembly_datum_initial_z_mm").unwrap();
+        assert!(translation["triangles"].as_array().unwrap().len() > top.len());
+        assert!(translation["dimensions"].as_array().unwrap().is_empty());
+        assert!(parameter_geometry(&api, "bore_diameter_mm").is_none());
+        assert!(
+            api["parameter_dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "bore_diameter_mm")
+        );
+
+        let placed = request("assembly");
+        assert_eq!(placed["assembly_items"][0]["id"], "nested/lid");
+        let geometry =
+            parameter_geometry(&placed["assembly_items"][0], "lid_thickness_mm").unwrap();
+        assert_eq!(geometry["triangles"], json!(top));
+        let thickness = &geometry["dimensions"][0];
+        assert_eq!(thickness["from_mm"], json!([11.0, -18.6, 47.5]));
+        assert_eq!(thickness["to_mm"], json!([11.0, -21.0, 47.5]));
+        let placed_seat = parameter_geometry(&placed["assembly_items"][0], "seat_z_mm").unwrap();
+        assert_eq!(placed_seat["triangles"], seat["triangles"]);
+        let coordinate = &placed_seat["dimensions"][0];
+        assert_eq!(coordinate["axis"], "Z");
+        assert_eq!(coordinate["value_mm"], 24.6);
+        assert_eq!(coordinate["from_mm"], json!([11.0, 6.0, 47.5]));
+        assert_eq!(coordinate["to_mm"], json!([11.0, -18.6, 47.5]));
+
+        for (path, document) in &files {
+            assert_eq!(fs::read_to_string(path).unwrap(), document.to_string());
+            fs::remove_file(path).unwrap();
+        }
+        for session in ["lid", "tray", "nested", "assembly"] {
+            fs::remove_dir(storage::session_dir(&project, session).unwrap()).unwrap();
+        }
+        fs::remove_dir(cad).unwrap();
+        fs::remove_dir(project).unwrap();
+    }
+
+    #[test]
+    fn view_reports_dependencies_from_the_evaluated_recipe_without_writing() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project = std::env::temp_dir().join(format!(
+            "atk-cad-view-parameters-{}-{timestamp}",
+            std::process::id()
+        ));
+        let cad = project.join(".cad");
+        fs::create_dir_all(&cad).unwrap();
+        let parameters_path = cad.join("parameters.json");
+
+        let mut documents = vec![(
+            parameters_path,
+            json!({"version":1,"parameters":{
+                "stock_mm":16,
+                "half_stock_mm":{"expr":["/",{"param":"stock_mm"},2]},
+                "width_mm":{"param":"half_stock_mm"},
+                "unused_mm":7
+            }}),
+        )];
+        let numeric = json!({"name":"Plain","base":{"shape":"box","min_mm":[0,0,0],"max_mm":[3,2,1]},"operations":[]});
+        let mut recipe = numeric.clone();
+        recipe["name"] = json!("Depends on shared parameters");
+        recipe["base"]["max_mm"][0] = json!({"expr":["+",{"param":"width_mm"},0]});
+
+        for (session, document) in [
+            ("dependent", json!({"version":5,"solid":recipe})),
+            ("plain", json!({"version":3,"solid":numeric})),
+            (
+                "nested",
+                json!({"version":4,"assembly":{"name":"Nested","items":[{"id":"dependent-leaf","session":"dependent"}]}}),
+            ),
+            (
+                "assembly",
+                json!({"version":4,"assembly":{"name":"Assembly","items":[
+                    {"id":"parent","session":"nested"},{"id":"plain-leaf","session":"plain"}
+                ]}}),
+            ),
+        ] {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::create_dir(&directory).unwrap();
+            documents.push((directory.join("part.json"), document));
+        }
+        for (path, document) in &documents {
+            fs::write(path, document.to_string()).unwrap();
+        }
+
+        let request = |session| {
+            let (status, response) = view(&project, session);
+            assert_eq!(status, "200 OK");
+            serde_json::from_str::<Value>(&response).unwrap()
+        };
+        let expected = json!(["half_stock_mm", "stock_mm", "width_mm"]);
+        let dependent = request("dependent");
+        assert_eq!(dependent["size_mm"][0], 8.0);
+        assert_eq!(dependent["parameter_dependencies"], expected);
+        assert!(request("plain").get("parameter_dependencies").is_none());
+
+        let assembly = request("assembly");
+        let leaves = assembly["assembly_items"].as_array().unwrap();
+        assert_eq!(leaves[0]["id"], "parent/dependent-leaf");
+        assert_eq!(leaves[0]["parameter_dependencies"], expected);
+        assert_eq!(leaves[1]["id"], "plain-leaf");
+        assert!(leaves[1].get("parameter_dependencies").is_none());
+        assert_eq!(
+            assembly["assembly_tree"][0]["children"][0]["parameter_dependencies"],
+            expected
+        );
+
+        for (path, document) in &documents {
+            assert_eq!(fs::read_to_string(path).unwrap(), document.to_string());
+            fs::remove_file(path).unwrap();
+        }
+        for session in ["dependent", "plain", "nested", "assembly"] {
+            fs::remove_dir(storage::session_dir(&project, session).unwrap()).unwrap();
+        }
+        fs::remove_dir(cad).unwrap();
+        fs::remove_dir(project).unwrap();
+    }
 }

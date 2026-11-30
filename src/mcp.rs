@@ -30,7 +30,6 @@ pub(crate) fn catalog() -> Value {
         }
     })];
 
-    let pair = json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2});
     let point = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let session_id =
         json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
@@ -47,11 +46,21 @@ pub(crate) fn catalog() -> Value {
             }}
         }}
     }));
+    let scalar = json!({"$ref":"#/$defs/scalar"});
+    let definitions = json!({"scalar":{"oneOf":[
+        {"type":"number"},
+        {"type":"object","additionalProperties":false,"required":["param"],
+            "properties":{"param":{"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}}},
+        {"type":"object","additionalProperties":false,"required":["expr"],
+            "properties":{"expr":{"type":"array","prefixItems":[{"enum":["+","-","*","/"]},scalar,scalar],"minItems":3,"maxItems":3,"items":false}}}
+    ]}});
+    let solid_pair = json!({"type":"array","items":scalar,"minItems":2,"maxItems":2});
+    let solid_point = json!({"type":"array","items":scalar,"minItems":3,"maxItems":3});
     let primitive = json!({"oneOf":[
         {"type":"object","additionalProperties":false,"required":["shape","min_mm","max_mm"],
-          "properties":{"shape":{"const":"box"},"min_mm":point,"max_mm":point,"radius_mm":{"type":"number","minimum":0}}},
+          "properties":{"shape":{"const":"box"},"min_mm":solid_point,"max_mm":solid_point,"radius_mm":{"allOf":[scalar,{"if":{"type":"number"},"then":{"minimum":0}}]}}},
         {"type":"object","additionalProperties":false,"required":["shape","center_mm","diameter_mm","z_mm"],
-          "properties":{"shape":{"const":"cylinder"},"center_mm":pair,"z_mm":pair,"diameter_mm":{"type":"number","exclusiveMinimum":0}}}
+          "properties":{"shape":{"const":"cylinder"},"center_mm":solid_pair,"z_mm":solid_pair,"diameter_mm":{"allOf":[scalar,{"if":{"type":"number"},"then":{"exclusiveMinimum":0}}]}}}
     ]});
     let operation = json!({
         "type":"object","additionalProperties":false,"required":["op","tool"],
@@ -67,19 +76,24 @@ pub(crate) fn catalog() -> Value {
             {"if":{"required":["datum_refs"]},"then":{"properties":{"op":{"const":"subtract"}}}}
         ]
     });
-    tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding or subtracting millimetre primitives from a base.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["solid"],"properties":{"solid":{
+    tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding or subtracting millimetre primitives. Numeric fields can reference project parameters or arithmetic expressions.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["solid"],"properties":{"solid":{
             "type":"object","additionalProperties":false,"required":["name","base","operations"],"properties":{
                 "name":{"type":"string","minLength":1,"maxLength":48},"base":primitive,
                 "operations":{"type":"array","maxItems":64,"items":operation},
                 "datum_edges":{"type":"array","items":{"type":"object","additionalProperties":false,
                     "required":["id","from_mm","to_mm"],"properties":{
                         "id":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
-                        "from_mm":point,"to_mm":point
+                        "from_mm":solid_point,"to_mm":solid_point
                     }
                 }}
             }
         }}}
+    }));
+    tools.push(json!({"name":"set_parameters","description":"Add or change project-wide parameter definitions. Validates every parameterised source solid before saving.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["parameters"],"properties":{
+            "parameters":{"type":"object","minProperties":1,"propertyNames":{"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":scalar}
+        }}
     }));
     tools.push(json!({"name":"check_interference","description":"Check volume overlap between the current constructed solid and another saved session in the same XYZ datum.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["other_session"],
@@ -114,6 +128,10 @@ pub(crate) fn catalog() -> Value {
         (
             "inspect",
             "Read the saved part and its overall XYZ dimensions.",
+        ),
+        (
+            "list_parameters",
+            "List the shared project parameter definitions and their resolved values.",
         ),
         (
             "list_fasteners",

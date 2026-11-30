@@ -1,7 +1,9 @@
 use crate::assembly::{Assembly, AssemblyInput};
 use crate::model::{Part, PartInput};
-use crate::solid::{SolidInput, SolidModel};
+use crate::parameters::{self, Parameters};
+use crate::solid::{BoxPlaneDependencies, SolidInput, SolidModel};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -12,6 +14,7 @@ const OUTLINE_VERSION: u32 = 1;
 const COMPONENT_VERSION: u32 = 2;
 pub(crate) const SOLID_VERSION: u32 = 3;
 pub(crate) const ASSEMBLY_VERSION: u32 = 4;
+pub(crate) const PARAMETRIC_SOLID_VERSION: u32 = 5;
 
 pub(crate) fn document_version(part: &Part) -> u32 {
     if part.holes().is_empty() && part.solid_count() == 1 {
@@ -32,7 +35,7 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct SolidDocument {
     version: u32,
-    solid: SolidInput,
+    solid: Value,
 }
 
 #[derive(Deserialize)]
@@ -161,15 +164,50 @@ pub(crate) fn load_part(path: &Path) -> Result<Part, String> {
 }
 
 pub(crate) fn load_model(path: &Path) -> Result<Model, String> {
+    load_model_with_snapshot(path, None)
+}
+
+pub(crate) fn load_model_and_recipe(path: &Path) -> Result<(Model, Option<Value>), String> {
     let input = read_document(path)?;
-    match parse_document(&input)? {
+    let saved = parse_document(&input)?;
+    match saved {
+        SavedDocument::Solid(document) if document.version == PARAMETRIC_SOLID_VERSION => {
+            let model = parametric_solid_model(&document.solid, path, None)?;
+            Ok((model, Some(document.solid)))
+        }
+        saved => model_from_document(saved, path, None).map(|model| (model, None)),
+    }
+}
+
+pub(crate) fn load_model_with_parameters(
+    path: &Path,
+    parameters: &Parameters,
+) -> Result<Model, String> {
+    load_model_with_snapshot(path, Some(parameters))
+}
+
+fn load_model_with_snapshot(path: &Path, parameters: Option<&Parameters>) -> Result<Model, String> {
+    let input = read_document(path)?;
+    let document = parse_document(&input)?;
+    model_from_document(document, path, parameters)
+}
+
+fn model_from_document(
+    document: SavedDocument,
+    path: &Path,
+    parameters: Option<&Parameters>,
+) -> Result<Model, String> {
+    match document {
         SavedDocument::Part(document)
             if matches!(document.version, OUTLINE_VERSION | COMPONENT_VERSION) =>
         {
             Part::new(document.part).map(Model::Part)
         }
         SavedDocument::Solid(document) if document.version == SOLID_VERSION => {
-            SolidModel::new(document.solid).map(|solid| Model::Solid(Box::new(solid)))
+            solid_model(document.solid)
+        }
+        SavedDocument::Solid(document) if document.version == PARAMETRIC_SOLID_VERSION => {
+            parametric_solid_model(&document.solid, path, parameters)
         }
         SavedDocument::Assembly(document) if document.version == ASSEMBLY_VERSION => {
             Assembly::new(document.assembly).map(Model::Assembly)
@@ -189,6 +227,70 @@ pub(crate) fn load_model(path: &Path) -> Result<Model, String> {
     }
 }
 
+fn solid_input(value: Value) -> Result<SolidInput, String> {
+    serde_json::from_value(value).map_err(|error| format!("Read saved solid definition: {error}"))
+}
+
+fn solid_model(numeric: Value) -> Result<Model, String> {
+    let input = solid_input(numeric)?;
+    SolidModel::new(input).map(|solid| Model::Solid(Box::new(solid)))
+}
+
+fn parametric_solid_model(
+    recipe: &Value,
+    path: &Path,
+    parameters: Option<&Parameters>,
+) -> Result<Model, String> {
+    let loaded;
+    let parameters = match parameters {
+        Some(parameters) => parameters,
+        None => {
+            let project = project_for_model(path)?;
+            loaded = Parameters::load(project)?;
+            &loaded
+        }
+    };
+    let (numeric, names) = parameters.resolve_with_names(recipe)?;
+    let planes = box_plane_dependencies(recipe, parameters)?;
+    let input = solid_input(numeric)?;
+    let model =
+        SolidModel::with_parameter_dependencies(input, names.into_iter().collect(), planes)?;
+    Ok(Model::Solid(Box::new(model)))
+}
+
+fn box_plane_dependencies(
+    recipe: &Value,
+    parameters: &Parameters,
+) -> Result<BoxPlaneDependencies, String> {
+    let mut planes = BoxPlaneDependencies::default();
+    let base = &recipe["base"];
+    if base["shape"] != "box" {
+        return Ok(planes);
+    }
+
+    for (side, name) in ["min_mm", "max_mm"].into_iter().enumerate() {
+        for axis in 0..3 {
+            let coordinate = &base[name][axis];
+            if parameters::contains_expressions(coordinate) {
+                let (_, names) = parameters.resolve_with_names(coordinate)?;
+                planes[side][axis].direct = coordinate["param"].as_str().map(str::to_owned);
+                planes[side][axis].names = names;
+            }
+        }
+    }
+    Ok(planes)
+}
+
+pub(crate) fn load_parametric_recipe(path: &Path) -> Result<Option<Value>, String> {
+    let input = read_document(path)?;
+    if let SavedDocument::Solid(document) = parse_document(&input)?
+        && document.version == PARAMETRIC_SOLID_VERSION
+    {
+        return Ok(Some(document.solid));
+    }
+    Ok(None)
+}
+
 pub(crate) fn load_asset_document(project: &Path, session: &str) -> Result<AssetDocument, String> {
     let directory = session_dir(project, session)?;
     load_asset_document_from(&directory)
@@ -198,7 +300,6 @@ pub(crate) fn load_asset_document_from(directory: &Path) -> Result<AssetDocument
     let input = read_document(&directory.join("part.json"))?;
     let mut hasher = DefaultHasher::new();
     input.hash(&mut hasher);
-    let revision = hasher.finish();
     let (name, assembly) = match parse_document(&input)? {
         SavedDocument::Part(document)
             if matches!(document.version, OUTLINE_VERSION | COMPONENT_VERSION) =>
@@ -206,7 +307,16 @@ pub(crate) fn load_asset_document_from(directory: &Path) -> Result<AssetDocument
             (document.part.name, None)
         }
         SavedDocument::Solid(document) if document.version == SOLID_VERSION => {
-            (document.solid.name, None)
+            (solid_input(document.solid)?.name, None)
+        }
+        SavedDocument::Solid(document) if document.version == PARAMETRIC_SOLID_VERSION => {
+            let project = project_for_model(directory)?;
+            let stamp = fs::read(parameters::document_path(project)).ok();
+            stamp.hash(&mut hasher);
+            let name = document.solid["name"]
+                .as_str()
+                .ok_or("Parametric solid has no saved name")?;
+            (name.to_owned(), None)
         }
         SavedDocument::Assembly(document) if document.version == ASSEMBLY_VERSION => {
             (document.assembly.name().to_owned(), Some(document.assembly))
@@ -217,8 +327,20 @@ pub(crate) fn load_asset_document_from(directory: &Path) -> Result<AssetDocument
     Ok(AssetDocument {
         name,
         assembly,
-        revision,
+        revision: hasher.finish(),
     })
+}
+
+fn project_for_model(path: &Path) -> Result<&Path, String> {
+    path.ancestors()
+        .find(|directory| {
+            directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(".cad"))
+        })
+        .and_then(Path::parent)
+        .ok_or_else(|| "Parametric solid must be stored inside a project's .cad directory".into())
 }
 
 fn read_document(path: &Path) -> Result<String, String> {
@@ -231,4 +353,69 @@ fn read_document(path: &Path) -> Result<String, String> {
 
 fn parse_document(input: &str) -> Result<SavedDocument, String> {
     serde_json::from_str(input).map_err(|error| format!("Read saved part JSON: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parametric_models_resolve_from_snapshot_and_invalidate_catalog_revision() {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project = std::env::temp_dir().join(format!(
+            "atk-cad-parameters-storage-{}-{timestamp}",
+            std::process::id()
+        ));
+        let directory = session_dir(&project, "fixture").unwrap();
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("part.json");
+        let recipe = json!({"name":"Fixture","base":{"shape":"box","min_mm":[0,0,0],
+            "max_mm":[{"param":"width_mm"},2,3]},"operations":[]});
+        let authored = json!({"version":PARAMETRIC_SOLID_VERSION,"solid":recipe});
+        fs::write(&path, authored.to_string()).unwrap();
+
+        let pending = Parameters::new(json!({"width_mm":9})).unwrap();
+        let width = |model: Model| {
+            let Model::Solid(solid) = model else {
+                unreachable!()
+            };
+            solid.inspect()["size_mm"][0].clone()
+        };
+        assert!(matches!(load_model(&path), Err(error) if error.contains("Unknown parameter")));
+        assert_eq!(
+            width(load_model_with_parameters(&path, &pending).unwrap()),
+            9.0
+        );
+        assert_eq!(load_parametric_recipe(&path).unwrap(), Some(recipe.clone()));
+        let original = load_asset_document(&project, "fixture").unwrap();
+
+        let params_path = parameters::document_path(&project);
+        fs::write(
+            &params_path,
+            json!({"version":1,"parameters":{"width_mm":12}}).to_string(),
+        )
+        .unwrap();
+        let (model, loaded_recipe) = load_model_and_recipe(&path).unwrap();
+        assert_eq!(width(model), 12.0);
+        assert_eq!(loaded_recipe, Some(recipe));
+        let current = load_asset_document(&project, "fixture").unwrap();
+        assert_eq!(current.name, "Fixture");
+        assert_ne!(original.revision, current.revision);
+        assert_eq!(
+            width(load_model_with_parameters(&path, &pending).unwrap()),
+            9.0
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), authored.to_string());
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&params_path).unwrap();
+        fs::remove_dir(&directory).unwrap();
+        fs::remove_dir(project.join(".cad")).unwrap();
+        fs::remove_dir(&project).unwrap();
+    }
 }
