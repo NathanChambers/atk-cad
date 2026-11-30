@@ -13,6 +13,8 @@
         <canvas id="model" tabindex="0" aria-label="3D part. Use arrow keys to orbit, Shift with arrow keys to pan, and plus or minus to zoom." aria-describedby="controls"></canvas>
         <svg id="parameter-dimension-overlay" aria-hidden="true" hidden></svg>
         <svg id="measure-overlay" aria-hidden="true" hidden></svg>
+        <svg id="interact-overlay" aria-hidden="true" hidden></svg>
+        <div id="interact-nodes" role="group" aria-label="Assembly joints" hidden></div>
         <span id="measure-hover" aria-hidden="true" hidden></span>
         <header>
             <div class="workspace" aria-label="CAD workspace">
@@ -51,6 +53,9 @@
                 <button id="measure-mode-distance" type="button" class="icon-control" aria-label="Distance" aria-pressed="false" aria-controls="measure-panel" title="Distance" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 16 13-13 5 5L8 21Zm9-9 2 2m-5 1 2 2m-5 1 2 2"/></svg>
                 </button>
+                <button id="interact-open" type="button" class="icon-control" aria-label="Interact" title="Interact" aria-controls="interact-panel" aria-pressed="false" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4H4v3m0-3 6 6m7 10h3v-3m0 3-6-6"/><circle cx="12" cy="12" r="3"/><path d="M15 4a8 8 0 0 1 5 5M9 20a8 8 0 0 1-5-5"/></svg>
+                </button>
                 <button id="assembly-toggle" type="button" class="icon-control" aria-label="Assembly parts" title="Assembly parts" aria-controls="assembly-panel" aria-expanded="false" hidden>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg>
                 </button>
@@ -85,6 +90,13 @@
                 <dt>Part ΔY</dt><dd id="measure-distance-y"></dd>
                 <dt>Part ΔZ</dt><dd id="measure-distance-z"></dd>
             </dl>
+        </aside>
+        <aside id="interact-panel" aria-labelledby="interact-title" hidden>
+            <div class="interact-heading"><h2 id="interact-title">Interact</h2><output id="interact-value" for="interact-position"></output></div>
+            <p id="interact-joint"></p>
+            <input type="range" id="interact-position" aria-label="Joint position" disabled>
+            <p id="interact-status" role="status"></p>
+            <p id="interact-contact" aria-live="polite" hidden></p>
         </aside>
         <footer><span id="controls">Drag to orbit · Right-drag to pan · Scroll to zoom</span></footer>
 

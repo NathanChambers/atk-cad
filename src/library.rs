@@ -139,7 +139,7 @@ impl ThumbnailCache {
     }
 }
 
-fn read_revision(project: &Path, session: &str) -> u64 {
+pub(crate) fn read_revision(project: &Path, session: &str) -> u64 {
     dependency_revision(session, |id| {
         let document = storage::load_asset_document(project, id).ok()?;
         Some(dependency_input(&document))

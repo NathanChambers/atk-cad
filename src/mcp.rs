@@ -33,10 +33,29 @@ pub(crate) fn catalog() -> Value {
     let point = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let session_id =
         json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
-    tools.push(json!({"name":"set_assembly","description":"Save placements of independently editable parts, solids, or subassemblies from the same project.",
+    let pose = json!({"type":"object","propertyNames":session_id,"additionalProperties":{"type":"number"}});
+    let limits = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}});
+    let joint = json!({"type":"object","additionalProperties":false,
+        "required":["id","item","kind","origin_mm","axis","limits","step"],
+        "properties":{"id":session_id,"item":session_id,"kind":{"enum":["revolute","prismatic"]},
+            "origin_mm":point,"axis":point,"limits":limits,"step":{"type":"number","exclusiveMinimum":0}}});
+    let step_name = json!({"type":"string","minLength":1});
+    let check_steps = json!({"type":"array","minItems":1,"maxItems":crate::checks::MAX_STEPS,"items":{"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["type","name","joint","target"],
+            "properties":{"type":{"const":"motion"},"name":step_name,"joint":session_id,"target":{"type":"number"},"pose":pose}},
+        {"type":"object","additionalProperties":false,"required":["type","name"],
+            "properties":{"type":{"const":"clearance"},"name":step_name,"pose":pose}}
+    ]}});
+    let checks = json!({"type":"object","maxProperties":crate::checks::MAX_CHECKS,"propertyNames":session_id,"additionalProperties":{
+        "type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":check_steps}
+    }});
+    tools.push(json!({"name":"set_assembly","description":"Save the complete assembly in one request, including part placements and optional joints, pose, and named checks.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["assembly"],"properties":{
             "assembly":{"type":"object","additionalProperties":false,"required":["name","items"],"properties":{
                 "name":{"type":"string","minLength":1,"maxLength":48},
+                "joints":{"type":"array","items":joint},
+                "pose":pose,
+                "checks":checks,
                 "items":{"type":"array","minItems":1,"maxItems":32,"items":{
                     "type":"object","additionalProperties":false,"required":["id","session"],"properties":{
                         "id":session_id,"session":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
@@ -46,6 +65,63 @@ pub(crate) fn catalog() -> Value {
             }}
         }}
     }));
+    for (name, description, required, properties) in [
+        (
+            "set_joint",
+            "Save a hinge or slide on a direct assembly item, including its complete nested branch.",
+            json!(["joint"]),
+            json!({"joint":joint}),
+        ),
+        (
+            "set_pose",
+            "Save joint positions in the active assembly. Omitted joints keep their positions.",
+            json!(["pose"]),
+            json!({"pose":pose}),
+        ),
+        (
+            "check_assembly_clearance",
+            "Check positive-volume overlap between placed assembly items at a supplied or saved pose.",
+            json!([]),
+            json!({"pose":pose}),
+        ),
+        (
+            "check_motion",
+            "Sample the connected reachable range for a joint, starting at the supplied or saved pose.",
+            json!(["joint"]),
+            json!({"joint":session_id,"pose":pose}),
+        ),
+        (
+            "set_check",
+            "Save or replace an ordered motion and clearance check on the current assembly.",
+            json!(["id", "steps"]),
+            json!({"id":session_id,"steps":check_steps}),
+        ),
+        (
+            "run_checks",
+            "Run a named assembly check, or all saved checks when id is omitted. Reports whether the checks passed.",
+            json!([]),
+            json!({"id":session_id}),
+        ),
+        (
+            "trace_parameter",
+            "Find direct and transitive uses of a project parameter in definitions and saved numeric fields.",
+            json!(["name"]),
+            json!({"name":{"type":"string"}}),
+        ),
+    ] {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","additionalProperties":false,"required":required,"properties":properties}}));
+    }
+    let patches = json!({"type":"array","items":{"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["action","value"],
+            "properties":{"action":{"const":"append"},"value":{"type":"object"}}},
+        {"type":"object","additionalProperties":false,"required":["action","id","changes"],
+            "properties":{"action":{"const":"update"},"id":session_id,"changes":{"type":"object"}}},
+        {"type":"object","additionalProperties":false,"required":["action","id"],
+            "properties":{"action":{"const":"remove"},"id":session_id}}
+    ]}});
+    tools.push(json!({"name":"patch_assembly","description":"Append, update, or remove assembly placements by stable ID.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":patches}}}));
     let scalar = json!({"$ref":"#/$defs/scalar"});
     let definitions = json!({"scalar":{"oneOf":[
         {"type":"number"},
@@ -56,40 +132,68 @@ pub(crate) fn catalog() -> Value {
     ]}});
     let solid_pair = json!({"type":"array","items":scalar,"minItems":2,"maxItems":2});
     let solid_point = json!({"type":"array","items":scalar,"minItems":3,"maxItems":3});
+    let nonnegative = json!({"allOf":[scalar,{"if":{"type":"number"},"then":{"minimum":0}}]});
+    let positive = json!({"allOf":[scalar,{"if":{"type":"number"},"then":{"exclusiveMinimum":0}}]});
     let primitive = json!({"oneOf":[
         {"type":"object","additionalProperties":false,"required":["shape","min_mm","max_mm"],
-          "properties":{"shape":{"const":"box"},"min_mm":solid_point,"max_mm":solid_point,"radius_mm":{"allOf":[scalar,{"if":{"type":"number"},"then":{"minimum":0}}]}}},
+          "properties":{"shape":{"const":"box"},"min_mm":solid_point,"max_mm":solid_point,"radius_mm":nonnegative}},
         {"type":"object","additionalProperties":false,"required":["shape","center_mm","diameter_mm","z_mm"],
-          "properties":{"shape":{"const":"cylinder"},"center_mm":solid_pair,"z_mm":solid_pair,"diameter_mm":{"allOf":[scalar,{"if":{"type":"number"},"then":{"exclusiveMinimum":0}}]}}}
+          "properties":{"shape":{"const":"cylinder"},"center_mm":solid_pair,"z_mm":solid_pair,"diameter_mm":positive}},
+        {"type":"object","additionalProperties":false,"required":["shape","start_mm","end_mm","diameter_mm"],
+          "properties":{"shape":{"const":"cylinder"},"start_mm":solid_point,"end_mm":solid_point,"diameter_mm":positive}},
+        {"type":"object","additionalProperties":false,"required":["shape","solid"],
+          "properties":{"shape":{"const":"construction"},"solid":{"$ref":"#/$defs/solid"},"source_session":session_id}},
+        {"type":"object","additionalProperties":false,"required":["shape","source","padding_mm"],
+          "properties":{"shape":{"const":"padded"},"source":{"$ref":"#/$defs/primitive"},"padding_mm":nonnegative}}
     ]});
     let operation = json!({
         "type":"object","additionalProperties":false,"required":["op","tool"],
         "properties":{
-            "op":{"enum":["add","subtract"]},"tool":primitive,
+            "op":{"enum":["add","subtract","intersect"]},"tool":{"$ref":"#/$defs/primitive"},
             "id":session_id,
             "datum_refs":{"type":"object","additionalProperties":false,"required":["x","y"],
                 "properties":{"x":session_id,"y":session_id}}
         },
-        "allOf":[
-            {"if":{"anyOf":[{"required":["id"]},{"required":["datum_refs"]}]},
-                "then":{"properties":{"tool":{"properties":{"shape":{"const":"cylinder"}}}}}},
-            {"if":{"required":["datum_refs"]},"then":{"properties":{"op":{"const":"subtract"}}}}
-        ]
+        "if":{"required":["datum_refs"]},
+        "then":{"properties":{"op":{"const":"subtract"},"tool":{"properties":{"shape":{"const":"cylinder"}}}}}
     });
-    tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding or subtracting millimetre primitives. Numeric fields can reference project parameters or arithmetic expressions.",
-        "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["solid"],"properties":{"solid":{
-            "type":"object","additionalProperties":false,"required":["name","base","operations"],"properties":{
-                "name":{"type":"string","minLength":1,"maxLength":48},"base":primitive,
-                "operations":{"type":"array","maxItems":64,"items":operation},
-                "datum_edges":{"type":"array","items":{"type":"object","additionalProperties":false,
-                    "required":["id","from_mm","to_mm"],"properties":{
-                        "id":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
-                        "from_mm":solid_point,"to_mm":solid_point
-                    }
-                }}
-            }
-        }}}
-    }));
+    let solid = json!({
+        "type":"object","additionalProperties":false,"required":["name","base","operations"],"properties":{
+            "name":{"type":"string","minLength":1,"maxLength":48},"base":{"$ref":"#/$defs/primitive"},
+            "operations":{"type":"array","maxItems":64,"items":{"$ref":"#/$defs/operation"}},
+            "datum_edges":{"type":"array","items":{"type":"object","additionalProperties":false,
+                "required":["id","from_mm","to_mm"],"properties":{
+                    "id":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
+                    "from_mm":solid_point,"to_mm":solid_point
+                }
+            }}
+        }
+    });
+    let mut solid_definitions = definitions.clone();
+    solid_definitions["primitive"] = primitive;
+    solid_definitions["operation"] = operation;
+    solid_definitions["solid"] = solid;
+    tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding, subtracting, or intersecting primitives, embedded recipes, and padded shapes. Numeric fields accept parameters and expressions.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":solid_definitions,"required":["solid"],
+            "properties":{"solid":{"$ref":"#/$defs/solid"}}}}));
+    let mut solid_patches = patches;
+    solid_patches["items"]["oneOf"][0]["properties"]["value"] = json!({"$ref":"#/$defs/operation"});
+    let base_patch = json!({"type":"object","description":"Merge fields into the current base. To change its shape, supply a complete replacement primitive.","properties":{
+        "shape":{"enum":["box","cylinder","construction","padded"]},"solid":{"$ref":"#/$defs/solid"},
+        "source":{"$ref":"#/$defs/primitive"},"padding_mm":nonnegative,"source_session":session_id
+    }});
+    tools.push(json!({"name":"patch_solid","description":"Update base fields or ordered operations by stable ID while preserving unrelated recipe expressions.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":solid_definitions,
+            "properties":{"base":base_patch,"operations":solid_patches}}}));
+    tools.push(json!({"name":"boolean_solid","description":"Append a union, subtraction, or intersection using a snapshot of another constructed solid in the same XYZ datum. Optional uniform outward padding applies to the operand before the boolean.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["op","other_session"],
+            "properties":{"op":{"enum":["union","subtract","intersect"]},"other_session":session_id,"id":session_id,"padding_mm":nonnegative}}}));
+    tools.push(json!({"name":"refresh_boolean_operand","description":"Replace an embedded operand by operation ID with its current source recipe while preserving padding. Use other_session to adopt a source for an older snapshot or choose a new source.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],
+            "properties":{"id":session_id,"other_session":session_id}}}));
+    tools.push(json!({"name":"pad_solid","description":"Wrap the current constructed solid in a uniform outward faceted offset; keep its original recipe and parameter expressions embedded.",
+        "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["padding_mm"],
+            "properties":{"padding_mm":nonnegative}}}));
     tools.push(json!({"name":"set_parameters","description":"Add or change project-wide parameter definitions. Validates every parameterised source solid before saving.",
         "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["parameters"],"properties":{
             "parameters":{"type":"object","minProperties":1,"propertyNames":{"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":scalar}
@@ -230,10 +334,18 @@ pub(crate) fn catalog() -> Value {
                 "properties":{"topic":{"type":"string","minLength":1}}}
         }),
     );
-    tools.push(json!({"name":"batch","description":"Run commands in order in the current session. The list structure is checked before execution. Execution stops on the first error and keeps earlier successful writes.",
+    tools.push(json!({"name":"batch","description":"Execute 1 to 1024 editor requests in order. Stops on the first failure and retains earlier successful edits.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["commands"],
             "properties":{"commands":{"type":"array","minItems":1,"maxItems":MAX_BATCH_COMMANDS,
                 "items":{"type":"object","required":["command"],"properties":{"command":{"type":"string","minLength":1}}}}}}
+    }));
+    let project_step = json!({"type":"object","additionalProperties":false,"required":["session","request"],
+        "properties":{"session":session_id,"request":{"type":"object","required":["command"],
+            "properties":{"command":{"type":"string","minLength":1}}}}});
+    tools.push(json!({"name":"project_batch","description":"Execute commands across explicitly named sessions of this project. A failed command or failed saved check stops later steps. Earlier edits stay applied.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["commands"],
+            "properties":{"commands":{"type":"array","minItems":1,"maxItems":MAX_BATCH_COMMANDS,
+                "items":project_step}}}
     }));
 
     Value::Array(tools)
@@ -306,7 +418,7 @@ fn dispatch(
                 None => return Some(error(-32602, "Expected protocolVersion")),
             };
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"atk-cad","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Batch commands with known inputs in one session. Split batches when later inputs depend on returned data. Use list_sessions to discover saved models and help to look up command schemas."})
+                "instructions":"Batch commands with known inputs. Use project_batch for ordered commands across named sessions. Split batches when later inputs depend on returned data. Use list_sessions to discover saved models and help to look up command schemas."})
         }
         "ping" => json!({}),
         "tools/list" if params.get("cursor").is_none() => json!({"tools":catalog}),

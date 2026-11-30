@@ -1,11 +1,13 @@
 use crate::model::{micrometres, valid_name};
+pub(crate) use crate::motion::JointInput;
+use crate::motion::{self, CollisionBody};
 use crate::parameters::Parameters;
 use crate::preview::{self, Mesh};
 use crate::solid::ParameterGeometry;
 use crate::storage::{self, Model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const MAX_NESTED_DEPTH: usize = 32;
@@ -16,6 +18,12 @@ const MAX_EXPANDED_ITEMS: usize = 512;
 pub(crate) struct AssemblyInput {
     name: String,
     items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) joints: Vec<JointInput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pose: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) checks: BTreeMap<String, crate::checks::Sequence>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -35,16 +43,27 @@ pub(crate) struct Assembly {
     pub(crate) input: AssemblyInput,
 }
 
+pub(crate) struct PreparedCollision {
+    bodies: Vec<CollisionBody>,
+}
+
 #[derive(Clone, Copy, Serialize)]
-struct Transform {
-    axes: [[f64; 3]; 3],
+pub(crate) struct Transform {
+    pub(crate) axes: [[f64; 3]; 3],
     #[serde(rename = "translation_mm")]
-    translation: [f64; 3],
+    pub(crate) translation: [f64; 3],
 }
 
 struct ReferenceTraversal {
     active: BTreeSet<String>,
     remaining: usize,
+}
+
+struct CollisionTraversal<'a> {
+    project: &'a Path,
+    parameters: &'a Parameters,
+    references: ReferenceTraversal,
+    bodies: Vec<CollisionBody>,
 }
 
 #[derive(Clone, Serialize)]
@@ -132,7 +151,178 @@ impl Assembly {
             }
         }
 
+        let mut joint_ids = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        for joint in &mut input.joints {
+            joint.validate()?;
+            validate_joint_target(&input.items, joint)?;
+            if !joint_ids.insert(joint.id.as_str()) {
+                return Err(format!("Duplicate joint ID '{}'", joint.id));
+            }
+            if !targets.insert(joint.item.as_str()) {
+                return Err(format!("Item '{}' already has a joint", joint.item));
+            }
+        }
+        validate_pose(&input.joints, &input.pose)?;
+        crate::checks::validate(&input)?;
         Ok(Self { input })
+    }
+
+    pub(crate) fn set_joint(&mut self, mut joint: JointInput) -> Result<(), String> {
+        joint.validate()?;
+        validate_joint_target(&self.input.items, &joint)?;
+        let target_in_use = self
+            .input
+            .joints
+            .iter()
+            .any(|other| other.id != joint.id && other.item == joint.item);
+        if target_in_use {
+            return Err(format!("Item '{}' already has a joint", joint.item));
+        }
+
+        let position = self.input.pose.get(&joint.id).copied().unwrap_or_default();
+        joint.validate_position(position)?;
+        if let Some(index) = self
+            .input
+            .joints
+            .iter()
+            .position(|existing| existing.id == joint.id)
+        {
+            let original = std::mem::replace(&mut self.input.joints[index], joint);
+            if let Err(error) = crate::checks::validate(&self.input) {
+                self.input.joints[index] = original;
+                return Err(error);
+            }
+        } else {
+            self.input.joints.push(joint);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_pose(&mut self, pose: BTreeMap<String, f64>) -> Result<(), String> {
+        validate_pose(&self.input.joints, &pose)?;
+        for (id, position) in pose {
+            if position == 0.0 {
+                self.input.pose.remove(&id);
+            } else {
+                self.input.pose.insert(id, position);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_assembly_clearance(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Value, String> {
+        validate_pose(&self.input.joints, pose)?;
+        self.prepare_collision(project, parameters)?
+            .check_clearance(self, pose)
+    }
+
+    pub(crate) fn check_motion(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        joint: &str,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Value, String> {
+        self.joint(joint)?;
+        validate_pose(&self.input.joints, pose)?;
+        self.prepare_collision(project, parameters)?
+            .check_motion(self, joint, pose)
+    }
+
+    pub(crate) fn joint(&self, id: &str) -> Result<&JointInput, String> {
+        self.input
+            .joints
+            .iter()
+            .find(|joint| joint.id == id)
+            .ok_or_else(|| format!("Unknown joint '{id}'"))
+    }
+
+    pub(crate) fn pose_with(
+        &self,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<BTreeMap<String, f64>, String> {
+        validate_pose(&self.input.joints, pose)?;
+        let mut merged = self.pose_values();
+        merged.extend(pose.iter().map(|(id, &position)| (id.clone(), position)));
+        Ok(merged)
+    }
+
+    fn pose_values(&self) -> BTreeMap<String, f64> {
+        self.input
+            .joints
+            .iter()
+            .map(|joint| {
+                let position = self.input.pose.get(&joint.id).copied().unwrap_or_default();
+                (joint.id.clone(), position)
+            })
+            .collect()
+    }
+
+    pub(crate) fn prepare_collision(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+    ) -> Result<PreparedCollision, String> {
+        let mut traversal = CollisionTraversal {
+            project,
+            parameters,
+            references: ReferenceTraversal::new(),
+            bodies: Vec::new(),
+        };
+        self.collect_collision_bodies(&BTreeMap::new(), "", Transform::IDENTITY, &mut traversal)?;
+        Ok(PreparedCollision {
+            bodies: traversal.bodies,
+        })
+    }
+
+    fn collect_collision_bodies(
+        &self,
+        pose: &BTreeMap<String, f64>,
+        prefix: &str,
+        parent: Transform,
+        traversal: &mut CollisionTraversal<'_>,
+    ) -> Result<(), String> {
+        for item in &self.input.items {
+            let id = item.qualified_id(prefix);
+            let transform = parent.compose(self.posed_item_transform(item, pose));
+            let key = traversal.references.enter(&item.session)?;
+            match item.source(traversal.project, traversal.parameters)? {
+                Model::Assembly(assembly) => assembly.collect_collision_bodies(
+                    &assembly.input.pose,
+                    &id,
+                    transform,
+                    traversal,
+                )?,
+                Model::Part(part) => traversal
+                    .bodies
+                    .extend(CollisionBody::part(&id, &part, transform)?),
+                Model::Solid(solid) => {
+                    traversal.bodies.push(CollisionBody::solid(
+                        &id,
+                        &solid.input.name,
+                        solid.manifold(),
+                        transform,
+                    )?);
+                }
+            }
+            traversal.references.active.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn posed_item_transform(&self, item: &Item, pose: &BTreeMap<String, f64>) -> Transform {
+        let baseline = item.transform();
+        let Some(joint) = self.input.joints.iter().find(|joint| joint.item == item.id) else {
+            return baseline;
+        };
+        let position = pose.get(&joint.id).copied().unwrap_or_default();
+        joint.transform(position).compose(baseline)
     }
 
     pub(crate) fn validate_references(
@@ -194,6 +384,10 @@ impl Assembly {
         if tree.iter().any(|node| node.children.is_some()) {
             result["assembly_tree"] = json!(tree);
         }
+        if !self.input.joints.is_empty() {
+            result["joints"] = json!(self.input.joints);
+            result["pose"] = json!(self.pose_values());
+        }
 
         result
     }
@@ -232,12 +426,8 @@ impl Assembly {
     ) -> Vec<PreviewNode> {
         let mut nodes = Vec::with_capacity(self.input.items.len());
         for item in &self.input.items {
-            let id = if prefix.is_empty() {
-                item.id.clone()
-            } else {
-                format!("{prefix}/{}", item.id)
-            };
-            let transform = parent.compose(item.transform());
+            let id = item.qualified_id(prefix);
+            let transform = parent.compose(self.posed_item_transform(item, &self.input.pose));
             let node = match traversal.enter(&item.session) {
                 Ok(key) => {
                     let node = match item.source(project, parameters) {
@@ -297,7 +487,64 @@ impl Assembly {
     }
 }
 
+impl PreparedCollision {
+    pub(crate) fn check_clearance(
+        &self,
+        assembly: &Assembly,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Value, String> {
+        let pose = assembly.pose_with(pose)?;
+        let bodies = self.placed_bodies(assembly, &pose)?;
+        motion::check_clearance(&bodies)
+    }
+
+    pub(crate) fn check_motion(
+        &self,
+        assembly: &Assembly,
+        joint: &str,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Value, String> {
+        let joint = assembly.joint(joint)?;
+        let pose = assembly.pose_with(pose)?;
+        let bodies = self.placed_bodies(assembly, &pose)?;
+        motion::check_motion(joint, pose[&joint.id], &bodies)
+    }
+
+    fn placed_bodies(
+        &self,
+        assembly: &Assembly,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Vec<CollisionBody>, String> {
+        let transforms: Vec<_> = assembly
+            .input
+            .joints
+            .iter()
+            .filter_map(|joint| {
+                let position = pose[&joint.id];
+                (position != 0.0).then(|| (joint.item.as_str(), joint.transform(position)))
+            })
+            .collect();
+        self.bodies
+            .iter()
+            .map(|body| {
+                let transform = transforms.iter().find(|(item, _)| body.belongs_to(item));
+                match transform {
+                    Some((_, transform)) => body.placed(*transform),
+                    None => Ok(body.clone()),
+                }
+            })
+            .collect()
+    }
+}
+
 impl Item {
+    fn qualified_id(&self, prefix: &str) -> String {
+        if prefix.is_empty() {
+            return self.id.clone();
+        }
+        format!("{prefix}/{}", self.id)
+    }
+
     fn source(&self, project: &Path, parameters: &Parameters) -> Result<Model, String> {
         let path = storage::session_dir(project, &self.session)?.join("part.json");
         storage::load_model_with_parameters(&path, parameters)
@@ -383,7 +630,7 @@ impl Item {
 }
 
 impl Transform {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         translation: [0.0; 3],
     };
@@ -394,16 +641,37 @@ impl Transform {
         Self { axes, translation }
     }
 
-    fn rotate(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn rotate(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
         std::array::from_fn(|axis| {
             self.axes[0][axis] * x + self.axes[1][axis] * y + self.axes[2][axis] * z
         })
     }
 
-    fn apply(self, point: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn apply(self, point: [f64; 3]) -> [f64; 3] {
         let rotated = self.rotate(point);
         std::array::from_fn(|axis| rotated[axis] + self.translation[axis])
     }
+}
+
+fn validate_joint_target(items: &[Item], joint: &JointInput) -> Result<(), String> {
+    if !items.iter().any(|item| item.id == joint.item) {
+        return Err(format!(
+            "Joint '{}' targets unknown direct assembly item '{}'",
+            joint.id, joint.item
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pose(joints: &[JointInput], pose: &BTreeMap<String, f64>) -> Result<(), String> {
+    for (id, &position) in pose {
+        let joint = joints
+            .iter()
+            .find(|joint| joint.id == *id)
+            .ok_or_else(|| format!("Unknown joint '{id}'"))?;
+        joint.validate_position(position)?;
+    }
+    Ok(())
 }
 
 impl ReferenceTraversal {
@@ -433,5 +701,86 @@ impl ReferenceTraversal {
         self.remaining -= 1;
         self.active.insert(key.clone());
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn preview_and_clearance_include_nested_leaves_and_other_preview_joints() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project =
+            std::env::temp_dir().join(format!("atk-cad-joints-{}-{stamp}", std::process::id()));
+        let profile = json!({"version":1,"part":{"name":"Profile","height_mm":1,"profile_mm":[[0,0],[1,0],[1,1],[0,1]]}});
+        let blocker = json!({"version":3,"solid":{"name":"Block","base":{"shape":"box","min_mm":[0,0,0],"max_mm":[1,1,1]},"operations":[]}});
+        let branch = json!({"version":4,"assembly":{"name":"Nested","items":[{"id":"sheet","session":"profile"}]}});
+        for (session, document) in [
+            ("profile", profile),
+            ("blocker", blocker),
+            ("branch", branch),
+        ] {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("part.json"), document.to_string()).unwrap();
+        }
+
+        let input = serde_json::from_value(json!({"name":"Main","items":[
+            {"id":"moving","session":"branch"},{"id":"blocker","session":"blocker","translation_mm":[5,0,0]}
+        ]})).unwrap();
+        let mut assembly = Assembly::new(input).unwrap();
+        let slide = serde_json::from_value(json!({"id":"slide","item":"moving","kind":"prismatic",
+            "origin_mm":[0,0,0],"axis":[2,0,0],"limits":[0,10],"step":0.5}))
+        .unwrap();
+        let block = serde_json::from_value(
+            json!({"id":"move-block","item":"blocker","kind":"prismatic",
+            "origin_mm":[0,0,0],"axis":[0,1,0],"limits":[0,3],"step":0.5}),
+        )
+        .unwrap();
+        assembly.set_joint(slide).unwrap();
+        assembly.set_joint(block).unwrap();
+        assembly
+            .set_pose(BTreeMap::from([("slide".into(), 2.0)]))
+            .unwrap();
+        let parameters = Parameters::default();
+        let preview = assembly.preview(&project, &parameters);
+        assert_eq!(preview["pose"]["slide"], 2.0);
+        assert_eq!(preview["pose"]["move-block"], 0.0);
+        assert_eq!(preview["joints"][0]["axis"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(preview["assembly_items"][0]["id"], "moving/sheet");
+        assert_eq!(
+            preview["assembly_items"][0]["transform"]["translation_mm"],
+            json!([2.0, 0.0, 0.0])
+        );
+
+        let saved = assembly.inspect();
+        let obstructed = assembly
+            .check_motion(&project, &parameters, "slide", &BTreeMap::new())
+            .unwrap();
+        assert!((obstructed["max"].as_f64().unwrap() - 4.0).abs() < 0.001);
+        let current = BTreeMap::from([("move-block".into(), 2.0)]);
+        let clear = assembly
+            .check_motion(&project, &parameters, "slide", &current)
+            .unwrap();
+        assert_eq!(clear["max"], 10.0);
+        assert_eq!(assembly.inspect(), saved);
+
+        let invalid = BTreeMap::from([("slide".into(), 1.0), ("no-joint".into(), 2.0)]);
+        assert!(assembly.set_pose(invalid).is_err());
+        assert_eq!(assembly.inspect(), saved);
+
+        for session in ["profile", "blocker", "branch"] {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::remove_file(directory.join("part.json")).unwrap();
+            fs::remove_dir(directory).unwrap();
+        }
+        fs::remove_dir(project.join(".cad")).unwrap();
+        fs::remove_dir(project).unwrap();
     }
 }

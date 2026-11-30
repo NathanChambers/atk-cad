@@ -56,12 +56,12 @@ const angles = {
 const depthCellSize = 48;
 
 export class ModelView {
-    constructor(canvas, orbitChanged, itemPicked, parameterViewChanged) {
+    constructor(canvas, orbitChanged, itemPicked, viewChanged) {
         const gl = canvas.getContext('webgl', { alpha: true, antialias: true });
         if (!gl) throw new Error('WebGL is unavailable in this browser.');
 
         this.canvas = canvas;
-        this.parameterViewChanged = parameterViewChanged;
+        this.viewChanged = viewChanged;
         this.gl = gl;
         this.shader = linkProgram(gl);
         this.faceBuffer = gl.createBuffer();
@@ -73,7 +73,9 @@ export class ModelView {
         this.target = [0, 0, 0];
         this.perspective = false;
         this.items = [];
+        this.motionPreview = false;
         this.measurement = null;
+        this.interaction = null;
         this.hiddenItems = new Set();
         this.parameterFaces = new Map();
         this.selectedItem = null;
@@ -108,11 +110,33 @@ export class ModelView {
         this.bounds = meshBounds(available);
         this.items = available.map(({ id, mesh }) => {
             const vertices = mesh.vertices.map(vertex => this.normalizedPoint(vertex));
-            return { id, mesh, vertices };
+            return { id, baseMesh: mesh, mesh, vertices };
         });
 
+        this.motionPreview = false;
         this.target = keepCamera ? this.normalizedPoint(target) : [0, 0, 0];
         this.setPresentation(hidden, selected);
+    }
+
+    setMotionPreview(transforms) {
+        if (!this.motionPreview && !transforms.size) return;
+
+        this.motionPreview = transforms.size > 0;
+        for (const item of this.items) {
+            const root = item.id?.split('/', 1)[0];
+            const transform = transforms.get(root);
+            if (!transform && item.mesh === item.baseMesh) continue;
+
+            const vertices = transform ? item.baseMesh.vertices.map(transform) : item.baseMesh.vertices;
+            item.mesh = transform ? { ...item.baseMesh, vertices } : item.baseMesh;
+            item.vertices = vertices.map(vertex => this.normalizedPoint(vertex));
+        }
+        this.uploadMeshes();
+    }
+
+    savedPlacementBounds(id) {
+        const matches = this.items.filter(item => matchesPlacement(item.id, id));
+        return matches.length ? meshBounds(matches.map(item => ({ mesh: item.baseMesh }))) : null;
     }
 
     setPresentation(hidden, selected) {
@@ -274,6 +298,7 @@ export class ModelView {
         canvas.addEventListener('contextmenu', event => event.preventDefault());
         canvas.addEventListener('pointerdown', event => {
             if (event.button < 0 || event.button > 2 || this.drag || this.faceCount === 0) return;
+            if (this.interaction?.beginPointer(event) || this.interaction?.drag) return;
             event.preventDefault();
             canvas.focus({ preventScroll: true });
             canvas.setPointerCapture(event.pointerId);
@@ -281,6 +306,7 @@ export class ModelView {
         });
         canvas.addEventListener('pointermove', event => {
             if (!this.drag) {
+                if (this.interaction?.active && this.interaction.movePointer(event)) return;
                 this.measurement?.move(event.clientX, event.clientY);
                 return;
             }
@@ -300,12 +326,18 @@ export class ModelView {
             orbitChanged();
         });
         canvas.addEventListener('pointerup', event => {
+            if (this.interaction?.endPointer(event)) return;
+            if (this.interaction?.active) return;
             if (this.drag?.id !== event.pointerId || this.drag.moved || event.button !== 0 || event.shiftKey) return;
             if (this.measurement?.pick(event.clientX, event.clientY, event.ctrlKey || event.metaKey)) return;
             if (this.items.some(item => item.id !== null)) itemPicked(this.pickItem(event.clientX, event.clientY));
         });
-        canvas.addEventListener('pointerleave', () => this.measurement?.clearHover());
+        canvas.addEventListener('pointerleave', () => {
+            this.measurement?.clearHover();
+            canvas.removeAttribute('data-motion-handle');
+        });
         canvas.addEventListener('lostpointercapture', event => {
+            this.interaction?.endPointer(event);
             if (this.drag?.id === event.pointerId) this.drag = null;
         });
         canvas.addEventListener('wheel', event => {
@@ -453,7 +485,7 @@ export class ModelView {
         gl.viewport(0, 0, width, height);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         this.measurement?.cameraChanged();
-        this.parameterViewChanged?.();
+        this.viewChanged?.();
         if (this.faceCount === 0) return;
 
         const extent = this.viewExtent(Math.min(width, height));

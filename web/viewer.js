@@ -1,4 +1,5 @@
 import { ModelView } from './model.js';
+import { AssemblyInteraction } from './interact.js';
 import { annotationDepthToleranceMm, dimensionGraphics, MeasurementOverlay, valueLabel } from './measure.js';
 import { ProjectBrowser } from './project-browser.js';
 
@@ -48,6 +49,7 @@ let sheetUrl = null;
 let pending = null;
 let model = null;
 let measurement = null;
+let interaction = null;
 let modelError = null;
 let viewRevision = 0;
 let isAssembly = false;
@@ -59,9 +61,17 @@ let selectedItem = null;
 const projectBrowser = new ProjectBrowser(workspacePicker, selectWorkspace);
 
 try {
-    model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem, paintParameterDimensions);
+    model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem, () => {
+        paintParameterDimensions();
+        if (interaction?.active) interaction.paint();
+    });
     measurement = new MeasurementOverlay(model);
     model.measurement = measurement;
+    interaction = new AssemblyInteraction(model, active => {
+        if (active) closeParameters();
+        applyAssemblyPresentation();
+    });
+    model.interaction = interaction;
 } catch (error) {
     modelError = error.message;
 }
@@ -69,6 +79,7 @@ try {
 canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     modelError = 'The 3D context was lost. Reload the viewer to reconnect.';
+    interaction?.setTarget(null);
     enableCamera(false);
     paintParameterDimensions();
     updateMeasurement();
@@ -84,6 +95,11 @@ document.addEventListener('keydown', event => {
     }
     if (event.key !== 'Escape') return;
 
+    if (interaction?.active) {
+        event.preventDefault();
+        interaction.close();
+        return;
+    }
     if (parameterOverlayOpen) {
         event.preventDefault();
         closeParameters();
@@ -115,6 +131,7 @@ parametersOpen.addEventListener('click', () => {
         closeParameters();
         return;
     }
+    interaction?.close();
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
     parametersPopover.showPopover();
 });
@@ -132,6 +149,7 @@ for (const button of document.querySelectorAll('#measure-mode-inspect, #measure-
 function openWorkspacePicker() {
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
     closeParameters();
+    interaction?.close();
     void projectBrowser.open(selected);
 }
 
@@ -282,6 +300,7 @@ function createAssemblyRow(item, depth) {
 }
 
 function selectItem(id) {
+    if (interaction?.active) return;
     if (id !== null && !assemblyRows.has(id)) return;
     if (id !== null) {
         for (let separator = id.lastIndexOf('/'); separator !== -1; separator = id.lastIndexOf('/', separator - 1)) {
@@ -298,7 +317,7 @@ function selectItem(id) {
 }
 
 function applyAssemblyPresentation() {
-    if (!modelError) model?.setPresentation(hiddenItems, selectedItem);
+    if (!modelError) model?.setPresentation(hiddenItems, interaction?.active ? null : selectedItem);
     updateParameterOverlay();
     updateAssemblyControls();
     updateMeasurement();
@@ -307,7 +326,7 @@ function applyAssemblyPresentation() {
 function updateMeasurement() {
     if (!measurement) return;
 
-    const available = Boolean(shown) && !modelError;
+    const available = Boolean(shown) && !modelError && !interaction?.active;
     measurement.setAvailable(available);
     if (!available) {
         measurement.setTarget(null, 'Open a part to measure its features.');
@@ -329,10 +348,12 @@ function updateMeasurement() {
 }
 
 function updateAssemblyControls() {
-    const selected = assemblyRows.get(selectedItem);
+    const selectionDisabled = Boolean(interaction?.active);
+    const selected = selectionDisabled ? null : assemblyRows.get(selectedItem);
     for (const { item, label, visibility, visibilityIcon, partIds, disclosure, children } of assemblyRows.values()) {
         const hidden = partIds.every(id => hiddenItems.has(id));
-        label.setAttribute('aria-pressed', String(item.id === selectedItem));
+        label.disabled = selectionDisabled;
+        label.setAttribute('aria-pressed', String(item === selected?.item));
         label.dataset.hidden = String(hidden);
         const action = hidden ? 'Show' : 'Hide';
         const description = partIds.length ? action + ' ' + item.label : item.label + ' unavailable';
@@ -563,6 +584,7 @@ function parameterFormula(definition, nested = false) {
 
 function clearPart(message) {
     shown = null;
+    interaction?.setTarget(null);
     loaded = null;
     loadedModel = null;
     standaloneDependencies = [];
@@ -618,6 +640,7 @@ async function refresh() {
         }
 
         loadedModel = modelData;
+        interaction?.setTarget(null);
         if (changedWorkspace && drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
         if (changedWorkspace) closeParameters();
 
@@ -645,6 +668,10 @@ async function refresh() {
         if (pendingPlacement) {
             focusPlacement(pendingPlacement);
             pendingPlacement = null;
+        }
+        if (!modelError && part.joints?.length) {
+            const labels = new Map([...assemblyRows].map(([id, row]) => [id, row.item.label]));
+            interaction?.setTarget(shown, part.joints, part.pose, labels, part.revision);
         }
 
         drawingSvg = part.drawing_svg;

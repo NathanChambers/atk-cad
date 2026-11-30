@@ -70,9 +70,21 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `export_step` | Optional `output_path` | Writes the source part as STEP AP214. The default filename is `part.step`. |
 | `export_drawing` | Optional `output_path` | Writes an SVG with third-angle views and dimensions for the base extrusion. The default filename is `drawing.svg`. |
 | `set_solid` | `solid.name`, `solid.base`, `solid.operations` | Saves an editable construction with one closed shell. |
+| `boolean_solid` | `op`, `other_session`, optional `id`, optional `padding_mm` | Appends a union, subtraction, or intersection with an embedded snapshot of another constructed solid. |
+| `refresh_boolean_operand` | `id`, optional `other_session` | Replaces the operand snapshot of a named Boolean operation with its current source recipe. |
+| `pad_solid` | `padding_mm` | Applies a uniform outward offset to the current constructed solid and preserves its recipe inside the new base. |
 | `list_parameters` | | Lists project parameter definitions and their resolved values. |
 | `set_parameters` | `parameters` | Adds or updates shared project parameters and validates the dependent solids before saving. |
-| `set_assembly` | `assembly.name`, `assembly.items` | Saves references and placements for parts in the same project. |
+| `set_assembly` | `assembly.name`, `assembly.items`, optional `joints`, `pose`, `checks` inside `assembly` | Saves the full assembly in one request. |
+| `set_joint` | `joint` | Adds or updates a hinge or slide for a direct assembly item. |
+| `set_pose` | `pose` | Updates the saved positions of the named joints. |
+| `set_check` | `id`, `steps` | Saves or replaces a named assembly check. |
+| `run_checks` | Optional `id` | Runs one named check or all saved checks and reports pass or fail without saving a pose. |
+| `check_assembly_clearance` | Optional `pose` | Checks placed assembly parts for positive-volume intersections at a pose. |
+| `check_motion` | `joint`, optional `pose` | Samples reachable travel from a pose and reports the limiting contacts. |
+| `patch_solid` | Optional `base`, `operations` | Edits base fields and adds, updates or removes operations by ID. |
+| `patch_assembly` | `items` | Adds, updates or removes placements by ID. |
+| `trace_parameter` | `name` | Reports authored expressions using a parameter directly or through another parameter. |
 | `check_interference` | `other_session` | Compares the current constructed solid with another session from the same project, in the shared XYZ datum. |
 | `list_fasteners` | | Lists embedded metric fastener sizes by standard. |
 | `inspect_fastener` | `size` | Returns nominal clearance hole diameters and socket head dimensions where available, with source references. |
@@ -80,6 +92,7 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `export_stl` | Optional `flip` and `output_path` | Writes a constructed solid in millimetres with its bottom at Z = 0. The default filename is `part.stl`. Set `flip` to `true` to rotate the part around X. |
 | `help` | Optional `topic` | Lists command schemas or returns the schema for one command. |
 | `batch` | `commands` | Runs a list of native commands in order in the current session. |
+| `project_batch` | `commands` of `{session, request}` | Runs native commands across sessions of the same project and stops at a failed command or saved check. |
 
 List profile vertices in perimeter order, starting at any vertex and using either winding. Closure is implicit. A profile supports 3 to 24 straight-sided vertices and may be concave. Each vertex must form a corner, and the boundary must be simple. The model extrudes the profile from Z = 0 along +Z. Coordinates are in millimetres with up to three decimal places and magnitudes up to 100,000. The height must be positive. Part names use 1 to 48 printable ASCII characters excluding backslashes.
 
@@ -160,7 +173,7 @@ Open **Parameters** in the viewer header to read values and formulas. Select a p
 
 ### Construct a solid
 
-Use `set_solid` with a starting primitive and an ordered list of `add` and `subtract` operations. Boxes accept `min_mm` and `max_mm` XYZ coordinates and an optional `radius_mm` for rounded XY corners. Cylinders accept `center_mm: [x, y]`, `diameter_mm`, and `z_mm: [bottom, top]`.
+Use `set_solid` with a starting primitive and an ordered list of `add`, `subtract`, and `intersect` operations. Boxes accept `min_mm` and `max_mm` XYZ coordinates and an optional `radius_mm` for rounded XY corners. Use a cylinder's `diameter_mm` with either `start_mm` and `end_mm` XYZ endpoints or `center_mm: [x, y]` and `z_mm: [bottom, top]` for vertical cylinders.
 
 ```json
 {
@@ -176,6 +189,32 @@ Use `set_solid` with a starting primitive and an ordered list of `add` and `subt
 ```
 
 With the tray selected, run `{"command":"check_interference","other_session":"board"}` to check for positive-volume overlap with a saved board at the same coordinates. Surface contact is permitted. `inspect` reports the tray bounds and volume. Constructed solids open in the viewer and export as faceted STEP and STL. STEP preserves the shared datum. STL shifts the part vertically onto the print bed. The element-query and engineering-drawing commands operate on profile-based parts.
+
+### Combine solids and add clearance
+
+Open the target construction and name another constructed solid from the same project. Both constructions use their source XYZ coordinates. The `op` choices are `union`, `subtract`, and `intersect`. To cut a clearance cavity, pass the clearance as `padding_mm` and give the operation an `id` for later editing.
+
+```json
+{"command":"boolean_solid","op":"subtract","other_session":"hinge-pin","padding_mm":0.25,"id":"pin-clearance"}
+```
+
+To grow a solid, use `pad_solid` in its session.
+
+```json
+{"command":"pad_solid","padding_mm":0.25}
+```
+
+Padding is a uniform outward offset in millimetres, evaluated as a faceted solid. This rounds sharp exterior corners and reduces internal openings. Use a nonnegative number, a parameter reference, or an arithmetic expression. Zero keeps the same geometry. Each command validates the resulting closed solid before it saves.
+
+`boolean_solid` embeds the operand's authored recipe. Later edits to the operand session leave the embedded recipe unchanged. Shared project parameters referenced inside it still resolve against the project's current values. `pad_solid` embeds the current recipe the same way. For direct authoring in `set_solid` or `patch_solid`, use `{"shape":"construction","solid":{...}}` to embed a recipe and `{"shape":"padded","source":{...},"padding_mm":0.25}` to pad any primitive. The `intersect` operation keeps the volume shared by the current construction and its tool. Bounds, the viewer, and exports use the resulting geometry.
+
+New Boolean operations keep their source session and get an ID if one was omitted. Use `inspect` to find the ID, then refresh that operation explicitly:
+
+```json
+{"command":"refresh_boolean_operand","id":"pin-clearance"}
+```
+
+For an older named snapshot, pass `other_session` once to record its source. You can also use this field to select a replacement source. Refresh preserves the operation, its padding and expressions, and its position in the recipe. If the updated geometry fails validation, the saved solid stays as it was.
 
 ## Look up fasteners and check a join
 
@@ -209,6 +248,8 @@ The check compares the nominal clearance hole to the selected series and reports
 
 Save the assembly in its own session. Each item has a unique `id` within its assembly, the `session` of an existing part, solid, or subassembly, and an optional display `label`. Reuse a part or subassembly by adding another placement. An assembly supports up to 32 direct items and 512 expanded placements. Cycles are rejected.
 
+To author the entire assembly in one save, include any `joints`, `pose`, and named `checks` beside `items` in `set_assembly`. Individual edits remain available through `set_joint`, `set_pose`, and `set_check`.
+
 ```json
 {
   "command": "set_assembly",
@@ -225,6 +266,39 @@ Save the assembly in its own session. Each item has a unique `id` within its ass
 
 Use `rotation_deg: [x, y, z]` to rotate around the source origin in X, then Y, then Z order. Use `translation_mm: [x, y, z]` to place that origin in the assembly. Subassembly placements move and rotate their entire branch. Both transforms default to zero, which keeps parts authored in the same datum aligned. Run `inspect` in the assembly session to see its direct references and placements. Run queries, edits, drawings, and exports in the individual source sessions.
 
+### Move a lid or a slide
+
+Author a joint on a direct assembly item. The axis and origin use assembly coordinates. The item's saved placement is its zero position. Use degrees for a `revolute` joint and millimetres for a `prismatic` joint.
+
+```json
+{"command":"set_joint","joint":{"id":"lid_hinge","item":"upper","kind":"revolute","origin_mm":[0,70,27],"axis":[-1,0,0],"limits":[0,105],"step":1}}
+```
+
+Run `check_motion` from the saved pose or pass a `pose` object of current joint positions. Other joints stay at that pose during the check. The returned range stops at the last checked clear position before the first sampled collision in each direction. Travel is sampled at the joint's step size. Thin collisions between samples may require a smaller step.
+
+Open **Interact** in a joint-backed assembly. Click a joint's viewport node to activate it. Drag the active joint's handle along its guide or use the slider. Part selection is paused until you leave Interact. The viewer's pose is temporary. Use `set_pose` to save a pose.
+
+### Save an assembly check
+
+The `checks` object in `set_assembly` maps IDs to objects containing `steps`. To add or replace one check on an existing assembly, use `set_check`.
+
+```json
+{"command":"set_check","id":"open-and-remove","steps":[
+  {"type":"clearance","name":"Closed clearance","pose":{"clip_release":0,"lid_hinge":0,"pcb_lift":0}},
+  {"type":"motion","name":"Release the clip","joint":"clip_release","target":14},
+  {"type":"motion","name":"Open the lid","joint":"lid_hinge","target":110},
+  {"type":"motion","name":"Lift the board","joint":"pcb_lift","target":36}
+]}
+```
+
+Each check begins at the saved assembly pose. A step's optional `pose` overrides the positions used for that step and the following steps. A passing motion step carries its target into the next step and checks the entire assembly for interference at the end pose. On failure, the check stops and reports the reached value, any blocking pair, and its overlap bounds. `run_checks` leaves the saved pose intact. A failing `run_checks` step stops a `project_batch` before later exports.
+
+### Edit part of a saved recipe
+
+`patch_solid` and `patch_assembly` accept an ordered list of patch records. Use `{"action":"append","value":{...}}` to add a record, `{"action":"update","id":"existing-id","changes":{...}}` to merge fields, and `{"action":"remove","id":"existing-id"}` to remove a named record. Updates preserve fields and expressions outside the patch.
+
+`patch_solid` merges fields into the current base. To switch the base's `shape`, provide the complete replacement primitive.
+
 Open the assembly from the project browser. Expand a subassembly to see its parts and select an item from the tree or viewport. Use the eye icon to toggle a part or branch. **Frame part** centers the view on the selected part or branch at the current zoom. **Open part** and **Open assembly** open the selected source in a separate tab. Visibility and selection are local to the assembly view. Saved source edits are picked up on refresh.
 
 ## CLI and MCP workflows
@@ -237,7 +311,22 @@ Pass a JSON array to the CLI, or use this native command:
 {"command":"batch","commands":[{"command":"inspect"},{"command":"export_step","output_path":"bracket.step"}]}
 ```
 
-Batches accept 1 to 1024 commands in one session. Nested batches and entries without a command name are rejected before execution. During execution, a failure stops the batch. `failed_command` is the one-based index and `replies` contains the completed command results. Completed writes remain applied. Split a batch when later requests need data from earlier replies. Use CLI `--batch` to require array input.
+Batches accept 1 to 1024 commands in one session. Nested batches and entries without a command name are rejected before execution. During execution, a failure stops the batch. `failed_command` is the one-based index and `replies` contains the completed command results. Completed writes remain applied. Batch commands with known inputs and split the sequence when a later request needs a returned value. Pipe a JSON array to the CLI or use `--batch --input FILE`. The `--batch` flag requires array input.
+
+Use `project_batch` to give each request its own session in the active project. For example, refresh a cut, run the assembly checks, then export the tray:
+
+```json
+{
+  "command": "project_batch",
+  "commands": [
+    {"session":"tray","request":{"command":"refresh_boolean_operand","id":"lid-seat"}},
+    {"session":"enclosure","request":{"command":"run_checks"}},
+    {"session":"tray","request":{"command":"export_stl","output_path":"tray.stl"}}
+  ]
+}
+```
+
+Pass this object through stdin, `--input FILE`, or the MCP `project_batch` tool. Each step names its session and contains a single native request. Invalid step formats and nested batches are rejected before any command runs. A failed command or failed `run_checks` result stops the sequence. Completed replies identify their session and command. The batch reports `failed_command`, `failed_session`, and `failed_reply` for an execution failure so you can see where to resume. Earlier edits stay saved.
 
 Pass `output_path` for a custom export destination. For a single CLI export you can use `--output FILE` instead. Relative destinations resolve from the project directory. The destination's parent directory must already exist. Use `.step` or `.stp` for STEP, `.svg` for drawings, and `.stl` for print files. When the path is omitted, exports go to the source session directory.
 

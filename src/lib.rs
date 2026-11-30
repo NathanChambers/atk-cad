@@ -1,11 +1,14 @@
 mod assembly;
+mod checks;
 mod cli;
+mod construction;
 mod drawing;
 mod fastener;
 mod library;
 mod mcp;
 mod measurement;
 mod model;
+mod motion;
 mod parameters;
 mod preview;
 mod query;

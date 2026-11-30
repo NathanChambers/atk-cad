@@ -12,6 +12,8 @@ body { margin: 0; overflow: hidden; }
 [hidden] { display: none !important; }
 
 #viewer {
+    --interact-accent: #ffbd54;
+    --interact-contact: #ff927f;
     position: relative;
     height: 100dvh;
     background-color: #171a20;
@@ -24,8 +26,13 @@ body { margin: 0; overflow: hidden; }
 #model:active { cursor: grabbing; }
 #model:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 #model[data-measuring]:not(:active) { cursor: crosshair; }
+#model[data-motion-handle]:not(:active) { cursor: grab; }
 
-#measure-overlay, #parameter-dimension-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#measure-overlay, #parameter-dimension-overlay, #interact-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#interact-nodes { position: absolute; inset: 0; pointer-events: none; }
+#interact-nodes .interact-node { position: absolute; transform: translate(-50%, -50%); width: 28px; height: 28px; min-height: 0; padding: 4px; border: 1px solid var(--interact-accent); border-radius: 50%; background: #312318; color: var(--interact-accent); cursor: pointer; pointer-events: auto; }
+#interact-nodes .interact-node:is(:hover, :focus-visible) { border-color: #ffe4b0; background: #573a1b; color: #ffe4b0; }
+.interact-node svg { display: block; width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 :is(#measure-overlay, #parameter-dimension-overlay) :is(polyline, line, circle) { fill: none; stroke-width: 1px; stroke-linecap: round; stroke-linejoin: round; }
 :is(#measure-overlay, #parameter-dimension-overlay) .measure-backing { stroke: #10141d; stroke-width: 3.2px; stroke-opacity: .86; }
 #measure-overlay .measure-hovered { stroke: #ecf9ff; stroke-opacity: .86; }
@@ -71,6 +78,22 @@ body { margin: 0; overflow: hidden; }
 #measure-values dd, #measure-distance-values dd { margin: 0; color: #a0ecfb; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #measure-distance-values dt { color: #b5c6d9; }
 #measure-distance-values dt:first-child, #measure-distance-total { color: #ffe5fa; font-weight: 650; }
+
+#interact-overlay .interact-guide { fill: none; stroke: var(--interact-accent); stroke-width: 1.5px; stroke-linecap: round; stroke-dasharray: 4 4; }
+#interact-overlay .interact-handle { fill: var(--interact-accent); stroke: #10141d; stroke-width: 2px; }
+#interact-overlay .interact-handle[data-state="checking"] { fill: #181d25; stroke: var(--interact-accent); stroke-dasharray: 2 2; }
+#interact-overlay .interact-handle[data-state="locked"] { fill: #181d25; stroke: var(--interact-accent); }
+#interact-overlay :is(.interact-stop, .interact-contact-bounds, .interact-contact-location) { fill: none; stroke: var(--interact-contact); stroke-width: 1.5px; stroke-linejoin: round; }
+#interact-overlay .interact-contact-location { stroke-dasharray: 3 2; }
+#interact-panel { position: absolute; right: 22px; bottom: 48px; z-index: 1; width: 300px; max-width: calc(100% - 44px); padding: 11px 13px; background: #171d26f5; border: 1px solid #526075; border-radius: 8px; box-shadow: 0 8px 26px #0006; font-size: 12px; }
+.interact-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 9px; }
+.interact-heading h2 { margin: 0; font-size: 13px; }
+#interact-value { color: var(--interact-accent); font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+#interact-joint { margin: 0; color: #c3d4e5; overflow-wrap: anywhere; }
+#interact-position { display: block; width: 100%; margin: 9px 0 5px; accent-color: var(--interact-accent); }
+#interact-position:focus-visible { outline: 2px solid var(--interact-accent); outline-offset: 2px; }
+#interact-status, #interact-contact { margin: 5px 0 0; color: #c3d4e5; overflow-wrap: anywhere; }
+#interact-contact { color: var(--interact-contact); }
 
 header {
     position: absolute;
@@ -425,16 +448,16 @@ footer {
 #part-origin:empty { display: none; }
 #open-source-part { color: #a8c6df; padding: 8px 5px; }
 
-@media (max-width: 650px) {
+@media (max-width: 740px) {
     header { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 12px; }
     .workspace { grid-column: 1 / -1; }
     .camera-views { justify-self: start; }
     footer { padding-right: 12px; }
     #drawing-popover, #parameters-popover { inset: 106px 12px auto; width: auto; max-height: calc(100dvh - 118px); }
     #assembly-panel { top: 102px; left: 12px; max-height: min(48dvh, calc(100dvh - 130px)); }
-    #measure-panel { right: 12px; max-width: calc(100% - 24px); }
+    #measure-panel, #interact-panel { right: 12px; max-width: calc(100% - 24px); }
 }
-@media (max-width: 450px) {
+@media (max-width: 500px) {
     .workspace { grid-column: 1; grid-row: 1; }
     .header-actions { grid-column: 2; grid-row: 1; }
     .camera-views { grid-column: 1 / -1; grid-row: 2; }

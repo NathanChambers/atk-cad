@@ -91,6 +91,140 @@ fn malformed_batch_is_rejected_before_it_can_write() {
 }
 
 #[test]
+fn project_batch_validates_before_writes_and_gates_exports_in_cli_and_mcp() {
+    let project = TestDirectory::new();
+    let cli_project = project.0.join("cli");
+    let mcp_project = project.0.join("mcp");
+    fs::create_dir(&cli_project).unwrap();
+    fs::create_dir(&mcp_project).unwrap();
+    let part: Value =
+        serde_json::from_str(include_str!("../examples/stepped-bracket.json")).unwrap();
+    let part_step = json!({"session":"bracket","request":part});
+    let malformed =
+        json!([part_step, {"session":"enclosure","request":{"command":"set_assembly"}}]);
+    let assembly = json!({"command":"set_assembly","assembly":{
+        "name":"Collision fixture",
+        "items":[{"id":"first","session":"bracket"},{"id":"second","session":"bracket"}],
+        "checks":{"preflight":{"steps":[{"type":"clearance","name":"Assembled clearance"}]}}
+    }});
+    let blocked = json!([
+        part_step,
+        {"session":"enclosure","request":assembly},
+        {"session":"enclosure","request":{"command":"run_checks","id":"preflight"}},
+        {"session":"bracket","request":{"command":"export_step","output_path":"skipped.step"}}
+    ]);
+
+    for (commands, failed_step, completed) in [(malformed, 2, 0), (blocked, 3, 2)] {
+        let direct = json!({"command":"project_batch","commands":commands});
+        let mcp_request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"project_batch","arguments":{"commands":commands}}});
+        let (output, cli) = run(&cli_project, &[], &direct);
+        let (_, mcp) = run(&mcp_project, &["--mcp"], &mcp_request);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(cli, mcp["result"]["structuredContent"]);
+        assert_eq!(mcp["result"]["isError"], true);
+        assert_eq!(cli["failed_command"], failed_step);
+        assert_eq!(cli["replies"].as_array().unwrap().len(), completed);
+        for root in [&cli_project, &mcp_project] {
+            assert_eq!(
+                root.join(".cad/session-bracket/part.json").is_file(),
+                completed != 0
+            );
+            assert_eq!(
+                root.join(".cad/session-enclosure/part.json").is_file(),
+                completed != 0
+            );
+            assert!(!root.join("skipped.step").exists());
+        }
+        if completed != 0 {
+            assert_eq!(cli["replies"][0]["session"], "bracket");
+            assert_eq!(cli["replies"][1]["command"], "set_assembly");
+            assert_eq!(cli["failed_session"], "enclosure");
+            assert_eq!(cli["failed_reply"]["result"]["passed"], false);
+        }
+    }
+
+    let commands = json!([
+        {"session":"bracket","request":{"command":"inspect"}},
+        {"session":"enclosure","request":{"command":"inspect"}}
+    ]);
+    let direct = json!({"command":"project_batch","commands":commands});
+    let mcp_request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"project_batch","arguments":{"commands":commands}}});
+    let (output, cli) = run(&cli_project, &[], &direct);
+    let (_, mcp) = run(&mcp_project, &["--mcp"], &mcp_request);
+    assert!(output.status.success());
+    assert_eq!(cli, mcp["result"]["structuredContent"]);
+    assert_eq!(cli["replies"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cutter_refresh_preserves_snapshot_padding_and_adopts_legacy_sources() {
+    let project = TestDirectory::new();
+    let cutter = json!({"name":"Old cutter","base":{"shape":"box","min_mm":[2,2,-1],"max_mm":[4,4,9]},"operations":[]});
+    let target = json!({"name":"Tray","base":{"shape":"box","min_mm":[0,0,0],"max_mm":[8,8,8]},
+        "operations":[{"op":"subtract","id":"opening","tool":{"shape":"padded","padding_mm":0.25,
+            "source":{"shape":"construction","solid":cutter}}}]});
+    let save = json!({"command":"project_batch","commands":[
+        {"session":"cutter","request":{"command":"set_solid","solid":cutter}},
+        {"session":"tray","request":{"command":"set_solid","solid":target}}
+    ]});
+    let (output, reply) = run(&project.0, &[], &save);
+    assert!(output.status.success(), "{reply}");
+    let tray = &["--session", "tray"];
+    let mut updated = cutter;
+    updated["base"]["max_mm"][0] = json!(5);
+    let save = json!({"command":"set_solid","solid":updated});
+    assert!(
+        run(&project.0, &["--session", "cutter"], &save)
+            .0
+            .status
+            .success()
+    );
+
+    let (_, snapshot) = run(&project.0, tray, &json!({"command":"inspect"}));
+    let old_tool = &snapshot["result"]["solid"]["operations"][0]["tool"];
+    assert_eq!(old_tool["source"]["solid"]["base"]["max_mm"][0], 4.0);
+    assert_eq!(old_tool["source"]["source_session"], Value::Null);
+    let refresh = json!({"command":"refresh_boolean_operand","id":"opening"});
+    let (_, no_source) = run(&project.0, tray, &refresh);
+    assert_eq!(no_source["ok"], false);
+
+    let adopt =
+        json!({"command":"refresh_boolean_operand","id":"opening","other_session":"cutter"});
+    let (output, adopted) = run(&project.0, tray, &adopt);
+    assert!(output.status.success(), "{adopted}");
+    let tool = &adopted["result"]["solid"]["operations"][0]["tool"];
+    assert_eq!(tool["source"]["source_session"], "cutter");
+    assert_eq!(tool["source"]["solid"]["base"]["max_mm"][0], 5.0);
+    assert_eq!(tool["padding_mm"], 0.25);
+    assert!(
+        adopted["result"]["volume_mm3"].as_f64().unwrap()
+            < snapshot["result"]["volume_mm3"].as_f64().unwrap()
+    );
+
+    let path = project.0.join(".cad/session-tray/part.json");
+    let original = fs::read(&path).unwrap();
+    let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"refresh_boolean_operand","arguments":{"id":"opening"}
+    }});
+    let (_, mcp) = run(&project.0, &["--session", "tray", "--mcp"], &mcp);
+    assert_eq!(mcp["result"]["structuredContent"], adopted);
+    let invalid =
+        json!({"command":"refresh_boolean_operand","id":"opening","other_session":"missing"});
+    assert!(!run(&project.0, tray, &invalid).0.status.success());
+    assert_eq!(fs::read(path).unwrap(), original);
+
+    let boolean = json!({"command":"boolean_solid","op":"subtract","other_session":"cutter"});
+    let (output, reply) = run(&project.0, tray, &boolean);
+    assert!(output.status.success(), "{reply}");
+    let saved = &reply["result"]["solid"]["operations"][1];
+    assert_eq!(saved["id"], "boolean-1");
+    assert_eq!(saved["tool"]["source_session"], "cutter");
+}
+
+#[test]
 fn feature_measurements_match_mcp_and_leave_the_model_unchanged() {
     let project = TestDirectory::new();
     let part = json!({"command":"set_part","part":{

@@ -1,7 +1,9 @@
+use crate::assembly::{Assembly, PreparedCollision};
 use crate::parameters::Parameters;
 use crate::{cli, drawing, library, preview, storage};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -9,6 +11,27 @@ use std::time::Duration;
 
 const USAGE: &str = "atk-cad [--project DIR] [--session ID] [--port PORT] [--headless]";
 const MAX_MANAGEMENT_BODY: usize = 4096;
+const MOTION_ASSEMBLIES: usize = 2;
+const MOTION_RESULTS: usize = 32;
+
+#[derive(Default)]
+struct MotionCache {
+    assemblies: VecDeque<CachedAssembly>,
+}
+
+struct CachedAssembly {
+    session: String,
+    revision: u64,
+    assembly: Assembly,
+    collision: PreparedCollision,
+    results: VecDeque<CachedMotion>,
+}
+
+struct CachedMotion {
+    joint: String,
+    pose: BTreeMap<String, f64>,
+    result: Value,
+}
 
 #[derive(Default)]
 struct ManagementHeaders {
@@ -69,9 +92,17 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut thumbnails = library::ThumbnailCache::default();
+    let mut motions = MotionCache::default();
     for stream in listener.incoming() {
         let stream = stream?;
-        match serve(stream, &project, &session, address.port(), &mut thumbnails) {
+        match serve(
+            stream,
+            &project,
+            &session,
+            address.port(),
+            &mut thumbnails,
+            &mut motions,
+        ) {
             Err(error) if !quiet_disconnect(&error) => eprintln!("{error}"),
             _ => {}
         }
@@ -96,6 +127,7 @@ fn serve(
     initial: &str,
     port: u16,
     thumbnails: &mut library::ThumbnailCache,
+    motions: &mut MotionCache,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(750)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -242,6 +274,12 @@ fn serve(
             "text/javascript",
             include_str!("../web/measure.js"),
         ),
+        "/interact.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript",
+            include_str!("../web/interact.js"),
+        ),
         "/measurement-geometry.js" => response(
             &mut stream,
             "200 OK",
@@ -275,6 +313,22 @@ fn serve(
             let (status, body) = view(project, session);
             response(&mut stream, status, "application/json", &body)
         }
+        "/api/motion" => match motion_view(project, query, motions) {
+            Ok(reply) => {
+                let status = if reply["ok"] == true {
+                    "200 OK"
+                } else {
+                    "422 Unprocessable Content"
+                };
+                response(&mut stream, status, "application/json", &reply.to_string())
+            }
+            Err(error) => response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                &json!({"ok":false,"error":error}).to_string(),
+            ),
+        },
         "/api/measure" => match measure_view(project, query) {
             Ok(reply) => {
                 let status = if reply["ok"] == true {
@@ -298,6 +352,144 @@ fn serve(
             "Unknown viewer route",
         ),
     }
+}
+
+fn motion_view(project: &Path, query: &str, cache: &mut MotionCache) -> Result<Value, String> {
+    let mut fields = BTreeMap::new();
+    for parameter in query.split('&') {
+        let (name, value) = parameter
+            .split_once('=')
+            .ok_or("Expected a motion query parameter")?;
+        if !matches!(name, "session" | "joint" | "pose")
+            || fields.insert(name, decode_query_value(value)?).is_some()
+        {
+            return Err("Expected one session, one joint, and an optional pose".into());
+        }
+    }
+    let session = fields
+        .remove("session")
+        .ok_or("Choose an assembly session")?;
+    let joint = fields.remove("joint").ok_or("Choose a joint")?;
+    let pose: Option<Value> = fields
+        .remove("pose")
+        .map(|value| serde_json::from_str(&value))
+        .transpose()
+        .map_err(|error| format!("Invalid pose: {error}"))?;
+    storage::session_dir(project, &session)?;
+    let pose = pose.map(serde_json::from_value).transpose();
+    let result = match pose {
+        Ok(pose) => cache.check(project, &session, &joint, &pose.unwrap_or_default()),
+        Err(error) => Err(format!("Invalid pose: {error}")),
+    };
+    Ok(match result {
+        Ok((result, revision)) => {
+            json!({"ok":true,"result":result,"revision":format!("{revision:016x}")})
+        }
+        Err(error) => json!({"ok":false,"error":error}),
+    })
+}
+
+impl MotionCache {
+    fn check(
+        &mut self,
+        project: &Path,
+        session: &str,
+        joint: &str,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<(Value, u64), String> {
+        let revision = library::read_revision(project, session);
+        if let Some(index) = self
+            .assemblies
+            .iter()
+            .position(|entry| entry.session == session && entry.revision == revision)
+        {
+            let mut entry = self.assemblies.remove(index).unwrap();
+            let result = entry.check(joint, pose);
+            self.assemblies.push_back(entry);
+            return result.map(|result| (result, revision));
+        }
+
+        let path = storage::session_dir(project, session)?.join("part.json");
+        let parameters = Parameters::load(project)?;
+        let model = storage::load_model_with_parameters(&path, &parameters)?;
+        let storage::Model::Assembly(assembly) = model else {
+            return Err("Open an assembly session".into());
+        };
+        assembly.joint(joint)?;
+        assembly.pose_with(pose)?;
+        let collision = assembly.prepare_collision(project, &parameters)?;
+        if library::read_revision(project, session) != revision {
+            return Err(
+                "Assembly changed during the motion check. Reload the workspace and try again."
+                    .into(),
+            );
+        }
+
+        let mut entry = CachedAssembly {
+            session: session.to_owned(),
+            revision,
+            assembly,
+            collision,
+            results: VecDeque::new(),
+        };
+        let result = entry.check(joint, pose);
+        self.assemblies.retain(|entry| entry.session != session);
+        if self.assemblies.len() == MOTION_ASSEMBLIES {
+            self.assemblies.pop_front();
+        }
+        self.assemblies.push_back(entry);
+        result.map(|result| (result, revision))
+    }
+}
+
+impl CachedAssembly {
+    fn check(&mut self, joint: &str, pose: &BTreeMap<String, f64>) -> Result<Value, String> {
+        let pose = self.assembly.pose_with(pose)?;
+        if let Some(index) = self
+            .results
+            .iter()
+            .position(|entry| entry.joint == joint && entry.pose == pose)
+        {
+            let entry = self.results.remove(index).unwrap();
+            let result = entry.result.clone();
+            self.results.push_back(entry);
+            return Ok(result);
+        }
+
+        let result = self.collision.check_motion(&self.assembly, joint, &pose)?;
+        if self.results.len() == MOTION_RESULTS {
+            self.results.pop_front();
+        }
+
+        self.results.push_back(CachedMotion {
+            joint: joint.to_owned(),
+            pose,
+            result: result.clone(),
+        });
+        Ok(result)
+    }
+}
+
+fn decode_query_value(input: &str) -> Result<String, String> {
+    let mut decoded = Vec::new();
+    let mut bytes = input.as_bytes().iter();
+    while let Some(&byte) = bytes.next() {
+        let value = match byte {
+            b'+' => b' ',
+            b'%' => {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|&byte| char::from(byte).to_digit(16))
+                        .ok_or("Invalid percent-encoded query value")
+                };
+                ((digit()? << 4) | digit()?) as u8
+            }
+            byte => byte,
+        };
+        decoded.push(value);
+    }
+    String::from_utf8(decoded).map_err(|_| "Expected a UTF-8 query value".into())
 }
 
 fn measure_view(project: &Path, query: &str) -> Result<serde_json::Value, String> {
@@ -508,6 +700,7 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         );
     }
 
+    let revision = library::read_revision(project, session);
     let result = Parameters::load(project).and_then(|parameters| {
         let model = storage::load_model_with_parameters(&path, &parameters)?;
         let mut view = match model {
@@ -533,6 +726,13 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         storage::Model::Assembly(assembly) => assembly.preview(project, &parameters),
         };
         view["parameters"] = cli::parameter_values(&parameters);
+        if view.get("joints").is_some() {
+            if library::read_revision(project, session) != revision {
+                return Err("Assembly changed while loading. Reload the workspace and try again.".into());
+            }
+
+            view["revision"] = json!(format!("{revision:016x}"));
+        }
         Ok(view)
     });
 
@@ -569,6 +769,52 @@ mod tests {
     use serde_json::Value;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reuses_motion_for_a_pose_and_invalidates_it_after_a_source_edit() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project =
+            std::env::temp_dir().join(format!("atk-cad-motion-{}-{stamp}", std::process::id()));
+        let save = |session: &str, document: Value| {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("part.json"), document.to_string()).unwrap();
+        };
+        let block = |y| {
+            json!({"version":3,"solid":{
+                "name":"Block","base":{"shape":"box","min_mm":[0,y,0],"max_mm":[1,y+1,1]},"operations":[]
+            }})
+        };
+        save("moving", block(0));
+        save("blocker", block(0));
+        save(
+            "assembly",
+            json!({"version":4,"assembly":{
+                "name":"Test","items":[{"id":"moving","session":"moving"},{"id":"blocker","session":"blocker","translation_mm":[5,0,0]}],
+                "joints":[{"id":"slide","item":"moving","kind":"prismatic","origin_mm":[0,0,0],"axis":[1,0,0],"limits":[0,10],"step":0.5}]
+            }}),
+        );
+
+        let request = "session=assembly&joint=slide";
+        let mut cache = MotionCache::default();
+        let blocked = motion_view(&project, request, &mut cache).unwrap();
+        let checked = blocked["result"]["max"].as_f64().unwrap();
+        assert!((checked - 4.0).abs() < 0.001);
+        assert_eq!(motion_view(&project, request, &mut cache).unwrap(), blocked);
+        assert_eq!(cache.assemblies[0].results.len(), 1);
+        let (_, body) = view(&project, "assembly");
+        let assembly: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(assembly["revision"], blocked["revision"]);
+
+        save("blocker", block(4));
+        let clear = motion_view(&project, request, &mut cache).unwrap();
+        assert_eq!(clear["result"]["max"], 10.0);
+        assert_ne!(clear["revision"], blocked["revision"]);
+        assert_eq!(cache.assemblies.len(), 1);
+    }
 
     #[test]
     fn parameter_faces_follow_mesh_indices_and_dimensions_follow_world_placement() {

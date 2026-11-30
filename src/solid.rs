@@ -1,7 +1,7 @@
 use crate::model::{Part, micrometres, mm, valid_name};
 use crate::preview::Mesh;
 use manifold_rust::{
-    linalg::{Vec2, Vec3, cross, dot, normalize},
+    linalg::{Mat3x4, Vec2, Vec3, cross, dot, length, normalize},
     manifold::Manifold,
     types::{Error, Polygons},
 };
@@ -60,6 +60,30 @@ impl DatumEdge {
 }
 
 impl SolidInput {
+    fn evaluate(&mut self, depth: usize) -> Result<Manifold, String> {
+        self.name = valid_name(&self.name)?;
+        if self.operations.len() > 64 {
+            return Err("A construction supports at most 64 boolean operations".into());
+        }
+        self.validate_feature_references()?;
+
+        let mut shape = self.base.evaluate(depth)?;
+        check_solid(&shape, "Base")?;
+        for (index, operation) in self.operations.iter_mut().enumerate() {
+            shape = match operation {
+                Operation::Add { tool, .. } => shape.union(&tool.evaluate(depth)?),
+                Operation::Subtract { tool, .. } => shape.difference(&tool.evaluate(depth)?),
+                Operation::Intersect { tool, .. } => shape.intersection(&tool.evaluate(depth)?),
+            };
+            check_solid(&shape, &format!("Operation {}", index + 1))?;
+        }
+
+        if shape.decompose().len() != 1 {
+            return Err("Construction must resolve to a single closed shell".into());
+        }
+        Ok(shape)
+    }
+
     fn validate_feature_references(&mut self) -> Result<(), String> {
         for datum in &mut self.datum_edges {
             if !crate::storage::valid_session_id(&datum.id) {
@@ -91,42 +115,43 @@ impl SolidInput {
         }
 
         for (index, operation) in self.operations.iter().enumerate() {
-            if let Operation::Add { tool, id: Some(id) } = operation {
-                if !matches!(tool, Primitive::Cylinder { .. }) {
-                    return Err("Only cylinder additions can name a boss".into());
-                }
-                if !crate::storage::valid_session_id(id) || !feature_ids.insert(id.clone()) {
-                    return Err(format!(
-                        "Invalid or duplicate measurement feature id '{id}'"
-                    ));
-                }
-            }
-            let Operation::Subtract {
-                tool,
-                id,
-                datum_refs,
-            } = operation
-            else {
-                continue;
+            let (tool, id, datum_refs) = match operation {
+                Operation::Add { tool, id } | Operation::Intersect { tool, id } => (tool, id, None),
+                Operation::Subtract {
+                    tool,
+                    id,
+                    datum_refs,
+                } => (tool, id, datum_refs.as_ref()),
             };
-            if !matches!(tool, Primitive::Cylinder { .. }) {
-                if id.is_some() || datum_refs.is_some() {
-                    return Err(
-                        "Only cylinder subtractions can name a bore or bind measurement datums"
-                            .into(),
-                    );
-                }
-                continue;
-            }
-
-            let id = id.clone().unwrap_or_else(|| format!("bore-{}", index + 1));
-            if !crate::storage::valid_session_id(&id) || !feature_ids.insert(id.clone()) {
+            let default_id = match operation {
+                Operation::Subtract {
+                    tool: Primitive::Cylinder(_),
+                    ..
+                } => Some(format!("bore-{}", index + 1)),
+                _ => None,
+            };
+            let id = id.as_ref().or(default_id.as_ref());
+            if let Some(id) = id
+                && (!crate::storage::valid_session_id(id) || !feature_ids.insert(id.clone()))
+            {
                 return Err(format!(
                     "Invalid or duplicate measurement feature id '{id}'"
                 ));
             }
 
             if let Some(datums) = datum_refs {
+                let Primitive::Cylinder(cylinder) = tool else {
+                    return Err(
+                        "Only vertical cylinder subtractions can bind measurement datums".into(),
+                    );
+                };
+                if cylinder.geometry()?.vertical_span().is_none() {
+                    return Err(
+                        "Only vertical cylinder subtractions can bind measurement datums".into(),
+                    );
+                }
+
+                let id = id.expect("cylinder subtractions have a feature ID");
                 for (axis, reference) in [&datums.x, &datums.y].into_iter().enumerate() {
                     if edges.get(reference.as_str()) != Some(&Some(axis)) {
                         let axis_name = ["X", "Y"][axis];
@@ -200,11 +225,36 @@ enum Primitive {
         #[serde(default, skip_serializing_if = "is_zero")]
         radius_mm: f64,
     },
-    Cylinder {
-        center_mm: [f64; 2],
-        diameter_mm: f64,
-        z_mm: [f64; 2],
+    Cylinder(CylinderInput),
+    Construction {
+        solid: Box<SolidInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_session: Option<String>,
     },
+    Padded {
+        source: Box<Primitive>,
+        padding_mm: f64,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CylinderInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    center_mm: Option<[f64; 2]>,
+    diameter_mm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    z_mm: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_mm: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_mm: Option<[f64; 3]>,
+}
+
+struct CylinderGeometry {
+    start: Vec3,
+    end: Vec3,
+    diameter: f64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -221,6 +271,11 @@ enum Operation {
         id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         datum_refs: Option<DatumReferences>,
+    },
+    Intersect {
+        tool: Primitive,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
 }
 
@@ -271,27 +326,7 @@ impl SolidModel {
     }
 
     pub(crate) fn new(mut input: SolidInput) -> Result<Self, String> {
-        input.name = valid_name(&input.name)?;
-        if input.operations.len() > 64 {
-            return Err("A construction supports at most 64 boolean operations".into());
-        }
-        input.validate_feature_references()?;
-
-        let mut shape = input.base.evaluate()?;
-        check_solid(&shape, "Base")?;
-
-        for (index, operation) in input.operations.iter().enumerate() {
-            shape = match operation {
-                Operation::Add { tool, .. } => shape.union(&tool.evaluate()?),
-                Operation::Subtract { tool, .. } => shape.difference(&tool.evaluate()?),
-            };
-            let label = format!("Operation {}", index + 1);
-            check_solid(&shape, &label)?;
-        }
-
-        if shape.decompose().len() != 1 {
-            return Err("Construction must resolve to a single closed shell".into());
-        }
+        let shape = input.evaluate(0)?;
 
         Ok(Self {
             input,
@@ -303,6 +338,10 @@ impl SolidModel {
 
     pub(crate) fn parameter_dependencies(&self) -> &[String] {
         &self.parameter_dependencies
+    }
+
+    pub(crate) fn manifold(&self) -> &Manifold {
+        &self.shape
     }
 
     pub(crate) fn inspect(&self) -> Value {
@@ -323,26 +362,22 @@ impl SolidModel {
         let Some(Operation::Subtract {
             id,
             datum_refs,
-            tool:
-                Primitive::Cylinder {
-                    center_mm,
-                    diameter_mm,
-                    z_mm,
-                },
+            tool: Primitive::Cylinder(cylinder),
         }) = self.input.operations.get(index)
         else {
             return Err(format!("Operation {operation} must subtract a cylinder"));
         };
 
+        let cylinder = cylinder.geometry()?;
+        let z_mm = cylinder
+            .vertical_span()
+            .ok_or_else(|| format!("Operation {operation} subtracts a non-vertical cylinder"))?;
         Ok(Bore {
             id: id.clone().unwrap_or_else(|| format!("bore-{operation}")),
             datum_refs: datum_refs.clone(),
-            center_mm: [
-                mm(micrometres(center_mm[0])?),
-                mm(micrometres(center_mm[1])?),
-            ],
-            diameter_mm: mm(micrometres(*diameter_mm)?),
-            z_mm: [mm(micrometres(z_mm[0])?), mm(micrometres(z_mm[1])?)],
+            center_mm: [cylinder.start.x, cylinder.start.y],
+            diameter_mm: cylinder.diameter,
+            z_mm,
         })
     }
 
@@ -413,8 +448,14 @@ impl SolidModel {
     }
 
     pub(crate) fn section_heights(&self, lower: f64, upper: f64) -> Result<Vec<f64>, String> {
-        Ok(self
-            .section_intervals(lower, upper)?
+        let intervals = self.section_intervals(lower, upper)?;
+        if intervals.is_empty() {
+            return Err(
+                "Fastener geometry checks require a construction using only boxes and vertical cylinders"
+                    .into(),
+            );
+        }
+        Ok(intervals
             .iter()
             .map(|ends| ends[0].midpoint(ends[1]))
             .collect())
@@ -425,19 +466,25 @@ impl SolidModel {
         lower: f64,
         upper: f64,
     ) -> Result<Vec<[f64; 2]>, String> {
-        // Box and cylinder cross sections are constant between their top and bottom faces.
+        // Only boxes and vertical cylinders have constant XY cross sections between these heights.
         let mut edges = vec![lower, upper];
         let tools = self
             .input
             .operations
             .iter()
             .map(|operation| match operation {
-                Operation::Add { tool, .. } | Operation::Subtract { tool, .. } => tool,
+                Operation::Add { tool, .. }
+                | Operation::Subtract { tool, .. }
+                | Operation::Intersect { tool, .. } => tool,
             });
         for primitive in std::iter::once(&self.input.base).chain(tools) {
             let heights = match primitive {
                 Primitive::Box { min_mm, max_mm, .. } => [min_mm[2], max_mm[2]],
-                Primitive::Cylinder { z_mm, .. } => *z_mm,
+                Primitive::Cylinder(cylinder) => match cylinder.geometry()?.vertical_span() {
+                    Some(span) => span,
+                    None => return Ok(Vec::new()),
+                },
+                Primitive::Construction { .. } | Primitive::Padded { .. } => return Ok(Vec::new()),
             };
             for height in heights {
                 let height = mm(micrometres(height)?);
@@ -599,25 +646,28 @@ impl Primitive {
         operation_index: Option<usize>,
         id: Option<String>,
     ) -> Option<CylinderSource> {
-        let Self::Cylinder {
-            center_mm,
-            diameter_mm,
-            z_mm,
-        } = self
-        else {
+        let Self::Cylinder(cylinder) = self else {
             return None;
         };
 
+        let cylinder = cylinder.geometry().ok()?;
         Some(CylinderSource {
             operation_index,
             id,
-            center_mm: *center_mm,
-            diameter_mm: *diameter_mm,
-            z_mm: *z_mm,
+            center_mm: [cylinder.start.x, cylinder.start.y],
+            diameter_mm: cylinder.diameter,
+            z_mm: cylinder.vertical_span()?,
         })
     }
 
-    fn evaluate(&self) -> Result<Manifold, String> {
+    fn evaluate(&mut self, depth: usize) -> Result<Manifold, String> {
+        const MAX_RECIPE_DEPTH: usize = 16;
+        if depth > MAX_RECIPE_DEPTH {
+            return Err(format!(
+                "Construction recipes support at most {MAX_RECIPE_DEPTH} nested operand levels"
+            ));
+        }
+
         match self {
             Self::Box {
                 min_mm,
@@ -647,24 +697,99 @@ impl Primitive {
                 };
                 Ok(shape.translate(min))
             }
-            Self::Cylinder {
-                center_mm,
-                diameter_mm,
-                z_mm,
+            Self::Cylinder(cylinder) => Ok(cylinder.geometry()?.evaluate()),
+            Self::Construction {
+                solid,
+                source_session,
             } => {
-                let [x, y] = *center_mm;
-                let min = checked_point([x, y, z_mm[0]])?;
-                let top = mm(micrometres(z_mm[1])?);
-                let diameter = mm(micrometres(*diameter_mm)?);
-                if diameter <= 0.0 || top <= min.z {
-                    return Err("Cylinder must have positive height and diameter".into());
+                if source_session
+                    .as_deref()
+                    .is_some_and(|session| !crate::storage::valid_session_id(session))
+                {
+                    return Err("Invalid source session for an embedded construction".into());
+                }
+                solid.evaluate(depth + 1)
+            }
+            Self::Padded { source, padding_mm } => {
+                if *padding_mm < 0.0 {
+                    return Err("Padding must be nonnegative".into());
+                }
+                let padding = mm(micrometres(*padding_mm)?);
+                let source = source.evaluate(depth + 1)?;
+                check_solid(&source, "Padding source")?;
+                if padding == 0.0 {
+                    return Ok(source);
                 }
 
-                let radius = diameter / 2.0;
-                let result = Manifold::cylinder(top - min.z, radius, radius, CYLINDER_SIDES);
-                Ok(result.translate(min))
+                let ball = Manifold::sphere(padding, 16);
+                if let Some(expanded) = source.try_dilate_by_convex(&ball, None, None)
+                    && check_solid(&expanded, "Padding").is_ok()
+                {
+                    return Ok(expanded);
+                }
+
+                let expanded = source.minkowski_sum(&ball);
+                check_solid(&expanded, "Padding")?;
+                Ok(expanded)
             }
         }
+    }
+}
+
+impl CylinderInput {
+    fn geometry(&self) -> Result<CylinderGeometry, String> {
+        let diameter = mm(micrometres(self.diameter_mm)?);
+        let (start, end) = match (self.center_mm, self.z_mm, self.start_mm, self.end_mm) {
+            (Some([x, y]), Some([bottom, top]), None, None) => {
+                let start = checked_point([x, y, bottom])?;
+                let end = checked_point([x, y, top])?;
+                if diameter <= 0.0 || end.z <= start.z {
+                    return Err("Cylinder must have positive height and diameter".into());
+                }
+                (start, end)
+            }
+            (None, None, Some(start), Some(end)) => {
+                let start = checked_point(start)?;
+                let end = checked_point(end)?;
+                if diameter <= 0.0 || length(end - start) == 0.0 {
+                    return Err("Cylinder needs distinct endpoints and a positive diameter".into());
+                }
+                (start, end)
+            }
+            _ => {
+                return Err(
+                    "Use either center_mm and z_mm or start_mm and end_mm for a cylinder".into(),
+                );
+            }
+        };
+        Ok(CylinderGeometry {
+            start,
+            end,
+            diameter,
+        })
+    }
+}
+
+impl CylinderGeometry {
+    fn vertical_span(&self) -> Option<[f64; 2]> {
+        let vertical = self.start.x == self.end.x && self.start.y == self.end.y;
+        vertical.then(|| [self.start.z.min(self.end.z), self.start.z.max(self.end.z)])
+    }
+
+    fn evaluate(&self) -> Manifold {
+        let radius = self.diameter / 2.0;
+        if let Some([bottom, top]) = self.vertical_span() {
+            let shape = Manifold::cylinder(top - bottom, radius, radius, CYLINDER_SIDES);
+            return shape.translate(Vec3::new(self.start.x, self.start.y, bottom));
+        }
+
+        let direction = self.end - self.start;
+        let height = length(direction);
+        let axis = direction / height;
+        let radial_x = normalize(cross(Vec3::new(0.0, 0.0, 1.0), axis));
+        let radial_y = cross(axis, radial_x);
+        let position = Mat3x4::from_cols(radial_x, radial_y, axis, self.start);
+        Manifold::cylinder(height, radius, radius, CYLINDER_SIDES).transform(&position)
     }
 }
 
@@ -734,4 +859,196 @@ fn round_coordinate(value: f64) -> f64 {
 
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(base: Value, operations: Value) -> Result<SolidModel, String> {
+        let input = serde_json::from_value(
+            json!({"name":"Cylinder test","base":base,"operations":operations}),
+        )
+        .unwrap();
+        SolidModel::new(input)
+    }
+
+    fn block() -> Value {
+        json!({"shape":"box","min_mm":[0,0,0],"max_mm":[10,10,10]})
+    }
+
+    #[test]
+    fn nested_construction_can_clip_a_solid() {
+        let model = model(
+            block(),
+            json!([{
+                "op":"intersect","id":"clip","tool":{"shape":"construction","solid":{
+                    "name":"  Clip tool  ",
+                    "base":{"shape":"box","min_mm":[5,0,0],"max_mm":[12,10,10]},
+                    "operations":[{"op":"subtract","tool":{
+                        "shape":"box","min_mm":[7,5,-1],"max_mm":[13,11,11]
+                    }}]
+                }}
+            }]),
+        )
+        .unwrap();
+        assert_eq!(model.bounds_mm(), [[5.0, 0.0, 0.0], [10.0, 10.0, 10.0]]);
+        assert!((model.manifold().volume() - 350.0).abs() < 1e-7);
+        assert!(model.section_intervals(0.0, 10.0).unwrap().is_empty());
+        let inspected = model.inspect();
+        let saved_recipe = &inspected["solid"];
+        assert_eq!(
+            saved_recipe["operations"][0]["tool"]["solid"]["name"],
+            "Clip tool"
+        );
+        let round_trip =
+            SolidModel::new(serde_json::from_value(saved_recipe.clone()).unwrap()).unwrap();
+        assert_eq!(round_trip.inspect(), inspected);
+    }
+
+    #[test]
+    fn simple_padding_has_axial_clearance_and_rounded_corners() {
+        let padded = model(
+            json!({"shape":"padded","source":block(),"padding_mm":1}),
+            json!([]),
+        )
+        .unwrap();
+        assert_eq!(padded.bounds_mm(), [[-1.0, -1.0, -1.0], [11.0, 11.0, 11.0]]);
+        let volume = padded.manifold().volume();
+        assert!(volume > 1600.0 && volume < 1728.0);
+        let unchanged = model(
+            json!({"shape":"padded","source":block(),"padding_mm":0}),
+            json!([]),
+        )
+        .unwrap();
+        assert_eq!(unchanged.bounds_mm(), [[0.0; 3], [10.0; 3]]);
+        assert!((unchanged.manifold().volume() - 1000.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn padded_recess_keeps_open_space_after_expansion() {
+        let model = model(
+            json!({"shape":"padded","padding_mm":0.5,"source":{"shape":"construction","solid":{
+                "name":"Recessed tray",
+                "base":{"shape":"box","min_mm":[0,0,0],"max_mm":[30,20,10],"radius_mm":2},
+                "operations":[
+                    {"op":"subtract","tool":{"shape":"box","min_mm":[2,2,2],"max_mm":[28,18,11],"radius_mm":1}},
+                    {"op":"add","tool":{"shape":"cylinder","center_mm":[6,6],"diameter_mm":4,"z_mm":[1,6]}},
+                    {"op":"subtract","tool":{"shape":"cylinder","center_mm":[6,6],"diameter_mm":2,"z_mm":[3,7]}}
+                ]
+            }}}),
+            json!([]),
+        )
+        .unwrap();
+        assert_eq!(model.bounds_mm(), [[-0.5; 3], [30.5, 20.5, 10.5]]);
+        let source = model.manifold();
+        let probe = Manifold::cube(Vec3::splat(0.1), false);
+        let overlap_at =
+            |position| intersection_volume(source, &probe.translate(position)).unwrap();
+        assert!(overlap_at(Vec3::new(2.25, 8.0, 7.0)) > 0.0009);
+        assert_eq!(overlap_at(Vec3::new(2.75, 8.0, 7.0)), 0.0);
+        assert_eq!(overlap_at(Vec3::new(8.75, 6.0, 4.0)), 0.0);
+    }
+
+    #[test]
+    fn validates_nested_operands_and_empty_intersection() {
+        let error = model(
+            json!({"shape":"padded","source":block(),"padding_mm":-0.0001}),
+            json!([]),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("nonnegative"));
+
+        let error = model(
+            block(),
+            json!([{"op":"intersect","tool":{
+                "shape":"box","min_mm":[20,20,20],"max_mm":[30,30,30]
+            }}]),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, "Operation 1 removed all solid material");
+
+        let error = model(
+            json!({"shape":"construction","solid":{"name":" ","base":block(),"operations":[]}}),
+            json!([]),
+        );
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn oriented_cylinder_base_has_caps_at_its_endpoints() {
+        let start = Vec3::new(2.0, 3.0, 4.0);
+        let axis = Vec3::new(3.0, 4.0, 12.0) / 13.0;
+        let model = model(
+            json!({"shape":"cylinder","start_mm":[2,3,4],"end_mm":[5,7,16],"diameter_mm":4}),
+            json!([]),
+        )
+        .unwrap();
+        let vertices = model.mesh().vertices;
+        for vertex in vertices {
+            let relative = point(vertex) - start;
+            let height = dot(relative, axis);
+            assert!(height.abs() < 1e-9 || (height - 13.0).abs() < 1e-9);
+            assert!((length(relative - axis * height) - 2.0).abs() < 1e-9);
+        }
+
+        assert!(model.section_intervals(0.0, 20.0).unwrap().is_empty());
+        assert!(model.inspect()["solid"]["base"].get("center_mm").is_none());
+    }
+
+    #[test]
+    fn side_cylinders_support_addition_and_subtraction_without_z_measurements() {
+        let model = model(block(), json!([
+            {"op":"add","id":"extension","tool":{"shape":"box","min_mm":[8,7,4],"max_mm":[11,9,6]}},
+            {"op":"add","id":"post","tool":{"shape":"cylinder","start_mm":[8,8,5],"end_mm":[14,8,5],"diameter_mm":2}},
+            {"op":"subtract","id":"side-hole","tool":{"shape":"cylinder","start_mm":[15,3,5],"end_mm":[-1,3,5],"diameter_mm":3}}
+        ])).unwrap();
+        assert_eq!(model.bounds_mm(), [[0.0, 0.0, 0.0], [14.0, 10.0, 10.0]]);
+        assert!(model.manifold().volume() < 1000.0);
+        assert!(model.bore(3).err().unwrap().contains("non-vertical"));
+        assert!(model.section_heights(0.0, 10.0).is_err());
+        assert!(model.cylinder_sources().is_empty());
+    }
+
+    #[test]
+    fn reverse_vertical_endpoints_keep_legacy_bore_geometry() {
+        let legacy = model(block(), json!([
+            {"op":"subtract","tool":{"shape":"cylinder","center_mm":[4,5],"z_mm":[-1,11],"diameter_mm":2}}
+        ])).unwrap();
+        let oriented = model(block(), json!([
+            {"op":"subtract","tool":{"shape":"cylinder","start_mm":[4,5,11],"end_mm":[4,5,-1],"diameter_mm":2},"datum_refs":{"x":"base-x-min","y":"base-y-min"}}
+        ])).unwrap();
+        assert_eq!(
+            legacy.inspect()["volume_mm3"],
+            oriented.inspect()["volume_mm3"]
+        );
+        let bore = oriented.bore(1).unwrap();
+        assert_eq!(bore.center_mm, [4.0, 5.0]);
+        assert_eq!(bore.z_mm, [-1.0, 11.0]);
+        assert_eq!(oriented.section_heights(0.0, 10.0).unwrap(), vec![5.0]);
+    }
+
+    #[test]
+    fn rejects_invalid_cylinder_definitions_and_oblique_datums() {
+        let mixed = json!({"shape":"cylinder","center_mm":[5,5],"z_mm":[0,1],"start_mm":[0,0,0],"end_mm":[1,0,0],"diameter_mm":2});
+        let identical =
+            json!({"shape":"cylinder","start_mm":[5,5,5],"end_mm":[5,5,5],"diameter_mm":2});
+        assert!(model(mixed, json!([])).is_err());
+        assert!(model(identical, json!([])).is_err());
+
+        let invalid = model(
+            block(),
+            json!([
+                {"op":"subtract","tool":{"shape":"cylinder","start_mm":[-1,3,5],"end_mm":[15,3,5],"diameter_mm":3},"datum_refs":{"x":"base-x-min","y":"base-y-min"}}
+            ]),
+        );
+        assert!(
+            invalid
+                .err()
+                .unwrap()
+                .contains("Only vertical cylinder subtractions")
+        );
+    }
 }
