@@ -274,7 +274,7 @@ impl Solid {
 }
 
 impl Hole {
-    fn profile(&self) -> Vec<Point> {
+    pub(crate) fn profile(&self) -> Vec<Point> {
         const SEGMENTS: usize = 32;
         let radius = self.diameter as f64 / 2.0;
         (0..SEGMENTS)

@@ -254,52 +254,68 @@ fn bore_sections(
 }
 
 fn boundary_distance(solid: &SolidModel, bore: &Bore, height: f64) -> Option<f64> {
+    let rings = solid.section(height);
+    let bore_index = realized_bore_ring(&rings, bore)?;
+    let origin = center(bore);
+    let neighboring_edge = rings
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != bore_index)
+        .flat_map(|(_, ring)| ring.iter().zip(ring.iter().cycle().skip(1)))
+        .map(|(&a, &b)| distance(origin, closest_on_segment(origin, a, b)))
+        .fold(f64::INFINITY, f64::min);
+    neighboring_edge.is_finite().then_some(neighboring_edge)
+}
+
+pub(crate) fn realized_bore_ring(rings: &[Vec<Vec2>], bore: &Bore) -> Option<usize> {
     let origin = center(bore);
     let radius = bore.diameter_mm / 2.0;
     let facet_radius = radius * (std::f64::consts::PI / f64::from(CYLINDER_SIDES)).cos();
-    let mut neighboring_edge = f64::INFINITY;
-    let mut enclosing_rings = 0;
-    let mut bore_ring = false;
-    for ring in solid.section(height) {
-        let mut closest = f64::INFINITY;
-        let mut farthest: f64 = 0.0;
-        let mut encloses_center = false;
-        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-            closest = closest.min(segment_distance(origin, a, b));
-            farthest = farthest.max(distance(origin, a));
-            if (a.y > origin.y) != (b.y > origin.y)
-                && origin.x < a.x + (b.x - a.x) * (origin.y - a.y) / (b.y - a.y)
-            {
-                encloses_center = !encloses_center;
-            }
+    let mut enclosing_rings = 0usize;
+    let mut bore_ring = None;
+    for (index, ring) in rings.iter().enumerate() {
+        if !ring_contains(ring, origin) {
+            continue;
         }
 
-        if encloses_center {
-            enclosing_rings += 1;
+        enclosing_rings += 1;
+        let mut closest = f64::INFINITY;
+        let mut farthest: f64 = 0.0;
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            closest = closest.min(distance(origin, closest_on_segment(origin, a, b)));
+            farthest = farthest.max(distance(origin, a));
         }
-        if encloses_center
-            && (closest - facet_radius).abs() < GEOMETRY_TOLERANCE_MM
+        if (closest - facet_radius).abs() < GEOMETRY_TOLERANCE_MM
             && (farthest - radius).abs() < GEOMETRY_TOLERANCE_MM
         {
-            bore_ring = true;
-        } else {
-            neighboring_edge = neighboring_edge.min(closest);
+            bore_ring = Some(index);
         }
     }
 
-    (bore_ring && enclosing_rings % 2 == 0 && neighboring_edge.is_finite())
-        .then_some(neighboring_edge)
+    bore_ring.filter(|_| enclosing_rings.is_multiple_of(2))
 }
 
-fn segment_distance(point: Vec2, a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn ring_contains(ring: &[Vec2], origin: Vec2) -> bool {
+    let mut contains = false;
+    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let crosses = (a.y > origin.y) != (b.y > origin.y);
+        if crosses && origin.x < a.x + (b.x - a.x) * (origin.y - a.y) / (b.y - a.y) {
+            contains = !contains;
+        }
+    }
+
+    contains
+}
+
+pub(crate) fn closest_on_segment(point: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let edge = b - a;
     let squared_length = dot2(edge, edge);
     if squared_length == 0.0 {
-        return distance(point, a);
+        return a;
     }
 
     let t = (dot2(point - a, edge) / squared_length).clamp(0.0, 1.0);
-    distance(point, a + edge * t)
+    a + edge * t
 }
 
 fn center(bore: &Bore) -> Vec2 {

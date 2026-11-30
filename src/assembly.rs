@@ -33,9 +33,10 @@ pub(crate) struct Assembly {
     pub(crate) input: AssemblyInput,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 struct Transform {
     axes: [[f64; 3]; 3],
+    #[serde(rename = "translation_mm")]
     translation: [f64; 3],
 }
 
@@ -59,6 +60,7 @@ struct PreviewLeaf {
     #[serde(flatten)]
     item: ItemSummary,
     mesh: Option<Mesh>,
+    transform: Transform,
 }
 
 #[derive(Serialize)]
@@ -301,6 +303,7 @@ impl Item {
         leaves.push(PreviewLeaf {
             item: item.clone(),
             mesh,
+            transform,
         });
         PreviewNode {
             item,

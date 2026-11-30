@@ -65,6 +65,8 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `list_elements` | | Lists the base, through holes, and component bodies with IDs and XYZ bounds. |
 | `inspect_element` | `id` | Returns one element's dimensions, bounds, and geometry. |
 | `measure_elements` | `from`, `to` | Returns axis-by-axis center and edge offsets, gaps, and overlaps between two element bounds. |
+| `list_features` | | Lists measurable features and their available dimensions in the source part. |
+| `measure_features` | `from`, `to` | Measures a pair of feature IDs returned by `list_features`. |
 | `export_step` | Optional `output_path` | Writes the source part as STEP AP214. The default filename is `part.step`. |
 | `export_drawing` | Optional `output_path` | Writes an SVG with third-angle views and dimensions for the base extrusion. The default filename is `drawing.svg`. |
 | `set_solid` | `solid.name`, `solid.base`, `solid.operations` | Saves an editable construction with one closed shell. |
@@ -99,6 +101,39 @@ $project = 'C:\path\to\your\saved\project'
 All coordinates use the saved model datum, with the base starting at Z = 0. Discover IDs again after reordering holes or components. A through-hole inspection includes its nominal XY center, diameter, and Z range.
 
 Measurements are ordered X, Y, Z. The center and edge deltas subtract the corresponding `from` coordinate from the `to` coordinate. For example, a positive X value in `max_delta_mm` gives the overhang past the base's positive X edge when the base is `from`. `axis_gap_mm` is the separation of the two projected intervals. `axis_overlap_mm` is their shared length. Both are zero when the intervals touch. These compare axis-aligned bounds, so the results describe envelopes and nominal holes.
+
+## Inspect feature dimensions
+
+Choose **Inspect** or **Distance** from the viewer header. Click the active tool again to return to navigation. In an assembly, select a visible source part first. Move over the model to reveal nearby snap points and preview the associated feature. In **Inspect**, click a snap to pin the feature's dimensions.
+
+In **Distance** mode, click one snap to start, then move to another point or edge for a live preview. Click again to pin the straight-line distance and the offsets along the source part's axes. Press Esc to clear the current measurement.
+
+When the cursor nears an exact perpendicular point on a straight edge, Distance snaps to it and shows a right-angle marker. If the first point is on a straight edge, Distance can also snap to a point perpendicular to that starting edge.
+
+In **Inspect**, Ctrl-click to add or remove features on the selected part. A regular click replaces the selection. Each selected feature shows its default value on the model. Select a dimension row to change the measurement shown for that feature.
+
+The viewport also snaps to visible edges and corners of the finished model, including cutouts and recesses. General curve snaps follow the displayed mesh. Named CAD anchors, such as bore centers, still use their exact feature coordinates.
+
+To measure the thickness of a flat part, use a side or angled view and snap to matching midpoints on the upper and lower straight edges.
+
+The CLI and MCP use the same measurements as the viewer. Run `list_features` in the source part to discover its overall envelope, straight edges, bores, and other supported geometry. Profile parts also expose component bounds. Constructed parts can expose rounded base corners, cylindrical bases, and raised cylindrical features. Run `measure_features` to compare two compatible features in the same source part.
+
+Each feature includes an ID, a label, an anchor, paths in part coordinates, and its available dimensions. The optional `snap_points` and `snap_paths` list selectable CAD points and straight runs. A dimension includes its value in millimetres, witness endpoints, its source, and a reference feature ID when applicable. The overall envelope uses the full model bounds. A rounded base radius comes from the construction, and the exposed height of a raised feature is measured from where it emerges from supporting material.
+
+```json
+{"command":"measure_features","from":"hole-1","to":"hole-2"}
+```
+
+For a constructed solid, give a cylinder operation a stable `id` to keep its feature identity through operation reordering. On a subtraction, set `datum_refs` to choose design references for the hole offsets. Box bases provide `base-x-min`, `base-x-max`, `base-y-min`, and `base-y-max`. These references follow changes to the base dimensions. Use `solid.datum_edges` with an `id`, `from_mm`, and `to_mm` to define an explicit datum segment.
+
+```json
+{
+  "op": "subtract",
+  "id": "front-left-fastener",
+  "tool": { "shape": "cylinder", "center_mm": [3.5, 3.5], "diameter_mm": 2.9, "z_mm": [-0.1, 2.5] },
+  "datum_refs": { "x": "base-x-min", "y": "base-y-min" }
+}
+```
 
 ## Build and check a solid
 

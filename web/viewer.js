@@ -1,4 +1,5 @@
 import { ModelView } from './model.js';
+import { MeasurementOverlay } from './measure.js';
 import { ProjectBrowser } from './project-browser.js';
 
 const workspacePath = document.querySelector('#workspace-path');
@@ -31,7 +32,10 @@ let drawingSvg = null;
 let sheetUrl = null;
 let pending = null;
 let model = null;
+let measurement = null;
 let modelError = null;
+let viewRevision = 0;
+let isAssembly = false;
 let assemblyItems = [];
 let assemblyRows = new Map();
 const hiddenItems = new Set();
@@ -41,6 +45,8 @@ const projectBrowser = new ProjectBrowser(workspacePicker, selectWorkspace);
 
 try {
     model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem);
+    measurement = new MeasurementOverlay(model);
+    model.measurement = measurement;
 } catch (error) {
     modelError = error.message;
 }
@@ -49,6 +55,7 @@ canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     modelError = 'The 3D context was lost. Reload the viewer to reconnect.';
     enableCamera(false);
+    updateMeasurement();
     updateAssemblyControls();
     showStatus(modelError);
 });
@@ -58,6 +65,9 @@ document.addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'p') {
         event.preventDefault();
         openWorkspacePicker();
+    }
+    if (event.key === 'Escape' && measurement?.active && !workspacePicker.open && !drawingPopover.matches(':popover-open')) {
+        measurement.clear();
     }
 });
 
@@ -135,6 +145,7 @@ function showAssemblyPanel(open) {
 }
 
 function setAssemblyItems(items, changedWorkspace, tree) {
+    isAssembly = Boolean(items);
     assemblyItems = items ?? [];
     const ids = new Set(assemblyItems.map(item => item.id));
     if (changedWorkspace) {
@@ -246,6 +257,31 @@ function selectItem(id) {
 function applyAssemblyPresentation() {
     if (!modelError) model?.setPresentation(hiddenItems, selectedItem);
     updateAssemblyControls();
+    updateMeasurement();
+}
+
+function updateMeasurement() {
+    if (!measurement) return;
+
+    const available = Boolean(shown) && !modelError;
+    measurement.setAvailable(available);
+    if (!available) {
+        measurement.setTarget(null, 'Open a part to measure its features.');
+        return;
+    }
+
+    if (!isAssembly) {
+        measurement.setTarget({ key: String(viewRevision), session: shown });
+        return;
+    }
+
+    const leaf = assemblyItems.find(item => item.id === selectedItem && item.mesh);
+    if (!leaf || hiddenItems.has(leaf.id)) {
+        measurement.setTarget(null, 'Select a visible assembly part to measure its features.');
+        return;
+    }
+
+    measurement.setTarget({ key: viewRevision + '/' + leaf.id, session: leaf.session, placement: leaf.id, transform: leaf.transform });
 }
 
 function updateAssemblyControls() {
@@ -322,6 +358,7 @@ function clearPart(message) {
 
     if (!modelError) model?.setMesh(null);
     enableCamera(false);
+    updateMeasurement();
     showStatus(message);
 }
 
@@ -356,6 +393,7 @@ async function refresh() {
 
         shown = selected;
         loaded = data;
+        viewRevision += 1;
         partInfo.textContent = part.name + ' · ' + part.size_mm.join(' × ') + ' mm';
         partInfo.title = partInfo.textContent;
         setAssemblyItems(part.assembly_items, changedWorkspace, part.assembly_tree);
@@ -385,6 +423,7 @@ async function refresh() {
         if (drawingPopover.matches(':popover-open')) setSheet(drawingSvg);
 
         enableCamera(!modelError);
+        updateMeasurement();
         showStatus(modelError);
     } catch (error) {
         if (!controller.signal.aborted) clearPart(error.message);

@@ -7,7 +7,7 @@ use manifold_rust::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(crate) const CYLINDER_SIDES: i32 = 40;
@@ -18,6 +18,174 @@ pub(crate) struct SolidInput {
     pub(crate) name: String,
     base: Primitive,
     operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    datum_edges: Vec<DatumEdge>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DatumReferences {
+    pub(crate) x: String,
+    pub(crate) y: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DatumEdge {
+    pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    pub(crate) from_mm: [f64; 3],
+    pub(crate) to_mm: [f64; 3],
+}
+
+impl DatumEdge {
+    pub(crate) fn normal_axis(&self) -> Option<usize> {
+        if self.from_mm[2] != self.to_mm[2] {
+            return None;
+        }
+
+        match (
+            self.from_mm[0] == self.to_mm[0],
+            self.from_mm[1] == self.to_mm[1],
+        ) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            _ => None,
+        }
+    }
+}
+
+impl SolidInput {
+    fn validate_feature_references(&mut self) -> Result<(), String> {
+        for datum in &mut self.datum_edges {
+            if !crate::storage::valid_session_id(&datum.id) {
+                return Err(format!("Invalid design datum edge id '{}'", datum.id));
+            }
+            if let Some(label) = &mut datum.label {
+                *label = valid_name(label)?;
+            }
+
+            for coordinate in datum.from_mm.iter_mut().chain(&mut datum.to_mm) {
+                *coordinate = mm(micrometres(*coordinate)?);
+            }
+            if datum.from_mm == datum.to_mm {
+                return Err(format!(
+                    "Design datum edge '{}' needs two distinct points",
+                    datum.id
+                ));
+            }
+        }
+
+        let base_edges = self.base_edges()?;
+        let mut edges = BTreeMap::new();
+        let mut feature_ids = BTreeSet::new();
+        for edge in base_edges.iter().chain(&self.datum_edges) {
+            if !feature_ids.insert(edge.id.clone()) {
+                return Err(format!("Duplicate measurement feature id '{}'", edge.id));
+            }
+            edges.insert(edge.id.as_str(), edge.normal_axis());
+        }
+
+        for (index, operation) in self.operations.iter().enumerate() {
+            if let Operation::Add { tool, id: Some(id) } = operation {
+                if !matches!(tool, Primitive::Cylinder { .. }) {
+                    return Err("Only cylinder additions can name a boss".into());
+                }
+                if !crate::storage::valid_session_id(id) || !feature_ids.insert(id.clone()) {
+                    return Err(format!(
+                        "Invalid or duplicate measurement feature id '{id}'"
+                    ));
+                }
+            }
+            let Operation::Subtract {
+                tool,
+                id,
+                datum_refs,
+            } = operation
+            else {
+                continue;
+            };
+            if !matches!(tool, Primitive::Cylinder { .. }) {
+                if id.is_some() || datum_refs.is_some() {
+                    return Err(
+                        "Only cylinder subtractions can name a bore or bind measurement datums"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+
+            let id = id.clone().unwrap_or_else(|| format!("bore-{}", index + 1));
+            if !crate::storage::valid_session_id(&id) || !feature_ids.insert(id.clone()) {
+                return Err(format!(
+                    "Invalid or duplicate measurement feature id '{id}'"
+                ));
+            }
+
+            if let Some(datums) = datum_refs {
+                for (axis, reference) in [&datums.x, &datums.y].into_iter().enumerate() {
+                    if edges.get(reference.as_str()) != Some(&Some(axis)) {
+                        let axis_name = ["X", "Y"][axis];
+                        return Err(format!(
+                            "Bore '{id}' requires a horizontal datum edge perpendicular to {axis_name} for reference '{reference}'"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn base_edges(&self) -> Result<Vec<DatumEdge>, String> {
+        let Primitive::Box {
+            min_mm,
+            max_mm,
+            radius_mm,
+        } = self.base
+        else {
+            return Ok(Vec::new());
+        };
+
+        let min = checked_point(min_mm)?;
+        let max = checked_point(max_mm)?;
+        let radius = mm(micrometres(radius_mm)?);
+        let edges = [
+            (
+                "base-x-min",
+                "Base left edge",
+                [min.x, min.y + radius, max.z],
+                [min.x, max.y - radius, max.z],
+            ),
+            (
+                "base-x-max",
+                "Base right edge",
+                [max.x, min.y + radius, max.z],
+                [max.x, max.y - radius, max.z],
+            ),
+            (
+                "base-y-min",
+                "Base front edge",
+                [min.x + radius, min.y, max.z],
+                [max.x - radius, min.y, max.z],
+            ),
+            (
+                "base-y-max",
+                "Base rear edge",
+                [min.x + radius, max.y, max.z],
+                [max.x - radius, max.y, max.z],
+            ),
+        ];
+        Ok(edges
+            .into_iter()
+            .map(|(id, label, from_mm, to_mm)| DatumEdge {
+                id: id.into(),
+                label: Some(label.into()),
+                from_mm,
+                to_mm,
+            })
+            .collect())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,8 +207,18 @@ enum Primitive {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
-    Add { tool: Primitive },
-    Subtract { tool: Primitive },
+    Add {
+        tool: Primitive,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    Subtract {
+        tool: Primitive,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        datum_refs: Option<DatumReferences>,
+    },
 }
 
 pub(crate) struct SolidModel {
@@ -49,9 +227,25 @@ pub(crate) struct SolidModel {
 }
 
 pub(crate) struct Bore {
+    pub(crate) id: String,
+    pub(crate) datum_refs: Option<DatumReferences>,
     pub(crate) center_mm: [f64; 2],
     pub(crate) diameter_mm: f64,
     pub(crate) z_mm: [f64; 2],
+}
+
+pub(crate) struct CylinderSource {
+    pub(crate) operation_index: Option<usize>,
+    pub(crate) id: Option<String>,
+    pub(crate) center_mm: [f64; 2],
+    pub(crate) diameter_mm: f64,
+    pub(crate) z_mm: [f64; 2],
+}
+
+pub(crate) struct CornerArcSource {
+    pub(crate) center_mm: [f64; 3],
+    pub(crate) radius_mm: f64,
+    pub(crate) start_deg: f64,
 }
 
 pub(crate) struct SurfaceMesh {
@@ -65,14 +259,15 @@ impl SolidModel {
         if input.operations.len() > 64 {
             return Err("A construction supports at most 64 boolean operations".into());
         }
+        input.validate_feature_references()?;
 
         let mut shape = input.base.evaluate()?;
         check_solid(&shape, "Base")?;
 
         for (index, operation) in input.operations.iter().enumerate() {
             shape = match operation {
-                Operation::Add { tool } => shape.union(&tool.evaluate()?),
-                Operation::Subtract { tool } => shape.difference(&tool.evaluate()?),
+                Operation::Add { tool, .. } => shape.union(&tool.evaluate()?),
+                Operation::Subtract { tool, .. } => shape.difference(&tool.evaluate()?),
             };
             let label = format!("Operation {}", index + 1);
             check_solid(&shape, &label)?;
@@ -86,16 +281,23 @@ impl SolidModel {
     }
 
     pub(crate) fn inspect(&self) -> Value {
+        let [min, max] = self.bounds_mm();
+        let size: [f64; 3] = std::array::from_fn(|axis| round_coordinate(max[axis] - min[axis]));
+        json!({"solid":self.input,"solid_count":1,"bounds_mm":{"min":min,"max":max},"size_mm":size,"volume_mm3":round_coordinate(self.shape.volume())})
+    }
+
+    pub(crate) fn bounds_mm(&self) -> [[f64; 3]; 2] {
         let bounds = self.shape.bounding_box();
         let min = [bounds.min.x, bounds.min.y, bounds.min.z].map(round_coordinate);
         let max = [bounds.max.x, bounds.max.y, bounds.max.z].map(round_coordinate);
-        let size: [f64; 3] = std::array::from_fn(|axis| round_coordinate(max[axis] - min[axis]));
-        json!({"solid":self.input,"solid_count":1,"bounds_mm":{"min":min,"max":max},"size_mm":size,"volume_mm3":round_coordinate(self.shape.volume())})
+        [min, max]
     }
 
     pub(crate) fn bore(&self, operation: usize) -> Result<Bore, String> {
         let index = operation.checked_sub(1).ok_or("Operations are 1-based")?;
         let Some(Operation::Subtract {
+            id,
+            datum_refs,
             tool:
                 Primitive::Cylinder {
                     center_mm,
@@ -108,6 +310,8 @@ impl SolidModel {
         };
 
         Ok(Bore {
+            id: id.clone().unwrap_or_else(|| format!("bore-{operation}")),
+            datum_refs: datum_refs.clone(),
             center_mm: [
                 mm(micrometres(center_mm[0])?),
                 mm(micrometres(center_mm[1])?),
@@ -117,11 +321,85 @@ impl SolidModel {
         })
     }
 
+    pub(crate) fn bores(&self) -> impl Iterator<Item = Bore> + '_ {
+        (1..=self.input.operations.len()).filter_map(|operation| self.bore(operation).ok())
+    }
+
+    pub(crate) fn datum_edges(&self) -> &[DatumEdge] {
+        &self.input.datum_edges
+    }
+
+    pub(crate) fn base_edges(&self) -> Result<Vec<DatumEdge>, String> {
+        self.input.base_edges()
+    }
+
+    pub(crate) fn box_base_bottom(&self) -> Result<Option<f64>, String> {
+        let Primitive::Box { min_mm, .. } = self.input.base else {
+            return Ok(None);
+        };
+        Ok(Some(checked_point(min_mm)?.z))
+    }
+
+    pub(crate) fn corner_arcs(&self) -> Vec<CornerArcSource> {
+        let Primitive::Box {
+            min_mm,
+            max_mm,
+            radius_mm,
+        } = self.input.base
+        else {
+            return Vec::new();
+        };
+        if radius_mm == 0.0 {
+            return Vec::new();
+        }
+
+        let size = std::array::from_fn(|axis| max_mm[axis] - min_mm[axis]);
+        rounded_box_corners(size, radius_mm)
+            .into_iter()
+            .map(|[x, y, start_deg]| CornerArcSource {
+                center_mm: [min_mm[0] + x, min_mm[1] + y, max_mm[2]],
+                radius_mm,
+                start_deg,
+            })
+            .collect()
+    }
+
+    pub(crate) fn cylinder_sources(&self) -> Vec<CylinderSource> {
+        let mut sources = Vec::new();
+        if let Some(base) = self.input.base.cylinder_source(None, None) {
+            sources.push(base);
+        }
+        for (index, operation) in self.input.operations.iter().enumerate() {
+            if let Operation::Add { tool, id } = operation
+                && let Some(source) = tool.cylinder_source(Some(index + 1), id.clone())
+            {
+                sources.push(source);
+            }
+        }
+        sources
+    }
+
+    pub(crate) fn height_range(&self) -> [f64; 2] {
+        self.bounds_mm().map(|point| point[2])
+    }
+
     pub(crate) fn section(&self, height: f64) -> Polygons {
         self.shape.slice(height).to_polygons()
     }
 
     pub(crate) fn section_heights(&self, lower: f64, upper: f64) -> Result<Vec<f64>, String> {
+        Ok(self
+            .section_intervals(lower, upper)?
+            .iter()
+            .map(|ends| ends[0].midpoint(ends[1]))
+            .collect())
+    }
+
+    pub(crate) fn section_intervals(
+        &self,
+        lower: f64,
+        upper: f64,
+    ) -> Result<Vec<[f64; 2]>, String> {
         // Box and cylinder cross sections are constant between their top and bottom faces.
         let mut edges = vec![lower, upper];
         let tools = self
@@ -129,7 +407,7 @@ impl SolidModel {
             .operations
             .iter()
             .map(|operation| match operation {
-                Operation::Add { tool } | Operation::Subtract { tool } => tool,
+                Operation::Add { tool, .. } | Operation::Subtract { tool, .. } => tool,
             });
         for primitive in std::iter::once(&self.input.base).chain(tools) {
             let heights = match primitive {
@@ -145,10 +423,7 @@ impl SolidModel {
         }
         edges.sort_by(f64::total_cmp);
         edges.dedup();
-        Ok(edges
-            .windows(2)
-            .map(|ends| (ends[0] + ends[1]) / 2.0)
-            .collect())
+        Ok(edges.windows(2).map(|ends| [ends[0], ends[1]]).collect())
     }
 
     pub(crate) fn mesh(&self) -> SurfaceMesh {
@@ -294,6 +569,29 @@ impl SurfaceMesh {
 }
 
 impl Primitive {
+    fn cylinder_source(
+        &self,
+        operation_index: Option<usize>,
+        id: Option<String>,
+    ) -> Option<CylinderSource> {
+        let Self::Cylinder {
+            center_mm,
+            diameter_mm,
+            z_mm,
+        } = self
+        else {
+            return None;
+        };
+
+        Some(CylinderSource {
+            operation_index,
+            id,
+            center_mm: *center_mm,
+            diameter_mm: *diameter_mm,
+            z_mm: *z_mm,
+        })
+    }
+
     fn evaluate(&self) -> Result<Manifold, String> {
         match self {
             Self::Box {
@@ -319,12 +617,7 @@ impl Primitive {
                 let shape = if radius == 0.0 {
                     Manifold::cube(size, false)
                 } else {
-                    let corners = [
-                        [size.x - radius, radius, -90.0],
-                        [size.x - radius, size.y - radius, 0.0],
-                        [radius, size.y - radius, 90.0],
-                        [radius, radius, 180.0],
-                    ];
+                    let corners = rounded_box_corners([size.x, size.y, size.z], radius);
                     let mut ring = Vec::with_capacity(32);
                     for [x, y, start] in corners {
                         for index in 0..8 {
@@ -357,6 +650,15 @@ impl Primitive {
             }
         }
     }
+}
+
+fn rounded_box_corners([width, depth, _]: [f64; 3], radius: f64) -> [[f64; 3]; 4] {
+    [
+        [width - radius, radius, -90.0],
+        [width - radius, depth - radius, 0.0],
+        [radius, depth - radius, 90.0],
+        [radius, radius, 180.0],
+    ]
 }
 
 fn intersection_volume(a: &Manifold, b: &Manifold) -> Result<f64, String> {

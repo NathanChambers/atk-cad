@@ -4,6 +4,7 @@ mod drawing;
 mod fastener;
 mod library;
 mod mcp;
+mod measurement;
 mod model;
 mod preview;
 mod query;

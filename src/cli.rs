@@ -5,7 +5,7 @@ use crate::storage::{
     ASSEMBLY_VERSION, Model, SOLID_VERSION, document_version, folder_document, list_sessions,
     load_model, load_part, normalize_folder, open_project, session_dir,
 };
-use crate::{drawing, fastener, library, mcp, query, recording, step, workspace};
+use crate::{drawing, fastener, library, mcp, measurement, query, recording, step, workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -51,6 +51,11 @@ enum Command {
         id: String,
     },
     MeasureElements {
+        from: String,
+        to: String,
+    },
+    ListFeatures,
+    MeasureFeatures {
         from: String,
         to: String,
     },
@@ -340,6 +345,10 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::InspectElement { id } => query::inspect(&load_part(&model_path)?, &id),
         Command::MeasureElements { from, to } => {
             query::measure(&load_part(&model_path)?, &from, &to)
+        }
+        Command::ListFeatures => measurement::list(&load_model(&model_path)?),
+        Command::MeasureFeatures { from, to } => {
+            measurement::measure(&load_model(&model_path)?, &from, &to)
         }
         Command::ExportStep { output_path } => {
             let path = export_path(directory, output_path, "part.step", &["step", "stp"])?;

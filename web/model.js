@@ -1,3 +1,5 @@
+import { meshMeasurementFeatures } from './measurement-geometry.js';
+
 const vertexSource = `
     attribute vec3 position;
     attribute vec3 normal;
@@ -51,6 +53,8 @@ const angles = {
     right: [0, 0],
 };
 
+const depthCellSize = 48;
+
 export class ModelView {
     constructor(canvas, orbitChanged, itemPicked) {
         const gl = canvas.getContext('webgl', { alpha: true, antialias: true });
@@ -68,9 +72,11 @@ export class ModelView {
         this.target = [0, 0, 0];
         this.perspective = false;
         this.items = [];
+        this.measurement = null;
         this.hiddenItems = new Set();
         this.selectedItem = null;
         this.bounds = { center: [0, 0, 0], extent: 1 };
+        this.depthIndex = null;
         [this.yaw, this.pitch] = angles.iso;
 
         this.position = gl.getAttribLocation(this.shader, 'position');
@@ -151,6 +157,55 @@ export class ModelView {
         return point.map((value, axis) => (value - center[axis]) / extent);
     }
 
+    measurementFeatures(placement = null, transform = null) {
+        if (this.hiddenItems.has(placement)) return [];
+
+        const item = this.items.find(item => item.id === placement);
+        return item ? meshMeasurementFeatures(item.mesh, transform) : [];
+    }
+
+    overlayProjection() {
+        const { rect, projectLocal, perspective } = this.viewportProjection();
+        const projectDetail = point => projectLocal(this.normalizedPoint(point));
+        const project = point => {
+            const detail = projectDetail(point);
+            return detail && [detail.x, detail.y];
+        };
+        const tolerance = Math.min(0.01 / this.bounds.extent, 0.001);
+        const isVisible = detail => {
+            if (!detail || !insideViewport(detail.x, detail.y, rect)) return false;
+
+            const nearest = this.surfaceAt(detail.x, detail.y, rect, projectLocal);
+            if (!nearest) return true;
+
+            // Compare in camera space so the tolerance is independent of perspective magnification.
+            const distance = perspective ? (1 / detail.depth - 1 / nearest.depth) / perspective : nearest.depth - detail.depth;
+            return distance <= tolerance;
+        };
+        return { rect, project, projectDetail, isVisible };
+    }
+
+    viewportProjection() {
+        const rect = this.canvas.getBoundingClientRect();
+        const { right, up, eye } = this.cameraAxes();
+        const perspective = this.perspectiveStrength();
+        const target = this.target;
+        const halfExtent = this.viewExtent(Math.min(rect.width, rect.height)) / 2;
+        const projectLocal = local => {
+            const relative = local.map((value, axis) => value - target[axis]);
+            const forward = dot(relative, eye);
+            const w = 1 - forward * perspective;
+            if (perspective && w < perspective / 2) return null;
+
+            const scale = halfExtent / w;
+            const x = rect.width / 2 + dot(relative, right) * scale;
+            const y = rect.height / 2 - dot(relative, up) * scale;
+            // Reciprocal clip W, like device depth, interpolates linearly in screen space.
+            return { x, y, w, depth: perspective ? 1 / w : forward };
+        };
+        return { rect, projectLocal, perspective };
+    }
+
     framePart(id) {
         const matches = this.items.filter(item => matchesPlacement(item.id, id));
         if (!matches.length) return;
@@ -183,7 +238,11 @@ export class ModelView {
             this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
         });
         canvas.addEventListener('pointermove', event => {
-            if (this.drag?.id !== event.pointerId) return;
+            if (!this.drag) {
+                this.measurement?.move(event.clientX, event.clientY);
+                return;
+            }
+            if (this.drag.id !== event.pointerId) return;
             const dx = event.clientX - this.drag.x;
             const dy = event.clientY - this.drag.y;
             if (dx === 0 && dy === 0) return;
@@ -200,8 +259,10 @@ export class ModelView {
         });
         canvas.addEventListener('pointerup', event => {
             if (this.drag?.id !== event.pointerId || this.drag.moved || event.button !== 0 || event.shiftKey) return;
+            if (this.measurement?.pick(event.clientX, event.clientY, event.ctrlKey || event.metaKey)) return;
             if (this.items.some(item => item.id !== null)) itemPicked(this.pickItem(event.clientX, event.clientY));
         });
+        canvas.addEventListener('pointerleave', () => this.measurement?.clearHover());
         canvas.addEventListener('lostpointercapture', event => {
             if (this.drag?.id === event.pointerId) this.drag = null;
         });
@@ -272,37 +333,72 @@ export class ModelView {
     }
 
     pickItem(clientX, clientY) {
-        const rect = this.canvas.getBoundingClientRect();
-        const { right, up, eye } = this.cameraAxes();
-        const perspective = this.perspectiveStrength();
-        const extent = this.viewExtent(Math.min(rect.width, rect.height));
-        const x = 2 * (clientX - rect.left - rect.width / 2) / extent;
-        const y = -2 * (clientY - rect.top - rect.height / 2) / extent;
-        let hit = null;
-        let nearest = -Infinity;
-        for (const { id, mesh, vertices } of this.items) {
-            if (this.hiddenItems.has(id)) continue;
+        const { rect, projectLocal } = this.viewportProjection();
+        const hit = this.surfaceAt(clientX - rect.left, clientY - rect.top, rect, projectLocal);
+        return hit?.id ?? null;
+    }
 
-            const projected = vertices.map(vertex => {
-                const relative = vertex.map((value, axis) => value - this.target[axis]);
-                const depth = dot(relative, eye);
-                const magnification = 1 / (1 - depth * perspective);
-                return [dot(relative, right) * magnification, dot(relative, up) * magnification, perspective ? magnification : depth];
-            });
-            for (const triangle of mesh.triangles) {
-                const [a, b, c] = triangle.map(index => projected[index]);
-                const depth = triangleDepth(x, y, a, b, c);
-                if (depth > nearest) {
-                    nearest = depth;
-                    hit = id;
-                }
-            }
+    surfaceAt(x, y, rect, projectLocal) {
+        if (!insideViewport(x, y, rect)) return null;
+
+        if (this.depthIndex?.width !== rect.width || this.depthIndex?.height !== rect.height) {
+            this.depthIndex = this.indexDepth(rect, projectLocal);
         }
 
+        const { rows, columns, cells } = this.depthIndex;
+        const column = Math.min(columns - 1, Math.floor(x / depthCellSize));
+        const row = Math.min(rows - 1, Math.floor(y / depthCellSize));
+        const candidates = cells.get(row * columns + column);
+        if (!candidates) return null;
+
+        let hit = null;
+        let nearest = -Infinity;
+        for (const { id, a, b, c } of candidates) {
+            const depth = triangleDepth(x, y, a, b, c);
+            if (depth > nearest) {
+                nearest = depth;
+                hit = { id, depth };
+            }
+        }
         return hit;
     }
 
+    indexDepth(rect, projectLocal) {
+        const columns = Math.ceil(rect.width / depthCellSize);
+        const rows = Math.ceil(rect.height / depthCellSize);
+        const cells = new Map();
+        for (const { id, mesh, vertices } of this.items) {
+            if (this.hiddenItems.has(id)) continue;
+
+            const projected = vertices.map(projectLocal);
+            for (const [first, second, third] of mesh.triangles) {
+                const a = projected[first];
+                const b = projected[second];
+                const c = projected[third];
+                if (!a || !b || !c) continue;
+
+                const area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                if (area >= 0) continue;
+
+                const left = Math.max(0, Math.floor(Math.min(a.x, b.x, c.x) / depthCellSize));
+                const right = Math.min(columns - 1, Math.floor(Math.max(a.x, b.x, c.x) / depthCellSize));
+                const top = Math.max(0, Math.floor(Math.min(a.y, b.y, c.y) / depthCellSize));
+                const bottom = Math.min(rows - 1, Math.floor(Math.max(a.y, b.y, c.y) / depthCellSize));
+                const candidate = { id, a, b, c };
+                for (let row = top; row <= bottom; row += 1) {
+                    for (let column = left; column <= right; column += 1) {
+                        const key = row * columns + column;
+                        if (!cells.has(key)) cells.set(key, []);
+                        cells.get(key).push(candidate);
+                    }
+                }
+            }
+        }
+        return { width: rect.width, height: rect.height, rows, columns, cells };
+    }
+
     draw() {
+        this.depthIndex = null;
         const { canvas, gl, uniform } = this;
         const ratio = Math.min(window.devicePixelRatio || 1, 2);
         const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
@@ -314,6 +410,7 @@ export class ModelView {
 
         gl.viewport(0, 0, width, height);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        this.measurement?.cameraChanged();
         if (this.faceCount === 0) return;
 
         const extent = this.viewExtent(Math.min(width, height));
@@ -370,21 +467,25 @@ function meshBounds(items) {
     return { center, extent: extent || 1 };
 }
 
-function triangleDepth(x, y, a, b, c) {
-    const bx = b[0] - a[0];
-    const by = b[1] - a[1];
-    const cx = c[0] - a[0];
-    const cy = c[1] - a[1];
-    const area = bx * cy - by * cx;
-    if (area <= 1e-15) return -Infinity;
+function insideViewport(x, y, rect) {
+    return x >= 0 && y >= 0 && x < rect.width && y < rect.height;
+}
 
-    const offsetX = x - a[0];
-    const offsetY = y - a[1];
+function triangleDepth(x, y, a, b, c) {
+    const bx = b.x - a.x;
+    const by = b.y - a.y;
+    const cx = c.x - a.x;
+    const cy = c.y - a.y;
+    const area = bx * cy - by * cx;
+    if (area >= -1e-15) return -Infinity;
+
+    const offsetX = x - a.x;
+    const offsetY = y - a.y;
     const u = (offsetX * cy - offsetY * cx) / area;
     const v = (bx * offsetY - by * offsetX) / area;
-    if (u < 0 || v < 0 || u + v > 1) return -Infinity;
+    if (u < -1e-9 || v < -1e-9 || u + v > 1 + 1e-9) return -Infinity;
 
-    return a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+    return a.depth + u * (b.depth - a.depth) + v * (c.depth - a.depth);
 }
 
 function dot(a, b) {

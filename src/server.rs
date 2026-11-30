@@ -235,6 +235,18 @@ fn serve(
             "text/javascript",
             include_str!("../web/model.js"),
         ),
+        "/measure.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript",
+            include_str!("../web/measure.js"),
+        ),
+        "/measurement-geometry.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript",
+            include_str!("../web/measurement-geometry.js"),
+        ),
         "/project-browser.js" => response(
             &mut stream,
             "200 OK",
@@ -262,6 +274,22 @@ fn serve(
             let (status, body) = view(project, session);
             response(&mut stream, status, "application/json", &body)
         }
+        "/api/measure" => match measure_view(project, query) {
+            Ok(reply) => {
+                let status = if reply["ok"] == true {
+                    "200 OK"
+                } else {
+                    "422 Unprocessable Content"
+                };
+                response(&mut stream, status, "application/json", &reply.to_string())
+            }
+            Err(error) => response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                &json!({"ok":false,"error":error}).to_string(),
+            ),
+        },
         _ => response(
             &mut stream,
             "404 Not Found",
@@ -269,6 +297,37 @@ fn serve(
             "Unknown viewer route",
         ),
     }
+}
+
+fn measure_view(project: &Path, query: &str) -> Result<serde_json::Value, String> {
+    let mut session = None;
+    let mut from = None;
+    let mut to = None;
+    for parameter in query.split('&') {
+        let (name, value) = parameter
+            .split_once('=')
+            .ok_or("Expected a measurement query parameter")?;
+        let slot = match name {
+            "session" => &mut session,
+            "from" => &mut from,
+            "to" => &mut to,
+            _ => return Err("Unknown measurement query parameter".into()),
+        };
+        if value.is_empty() || slot.replace(value).is_some() {
+            return Err(format!(
+                "Expected one nonempty '{name}' measurement parameter"
+            ));
+        }
+    }
+
+    let session = session.ok_or("Choose a source session to measure")?;
+    let directory = storage::session_dir(project, session)?;
+    let request = match (from, to) {
+        (None, None) => json!({"command":"list_features"}),
+        (Some(from), Some(to)) => json!({"command":"measure_features","from":from,"to":to}),
+        _ => return Err("Provide both feature IDs to measure a pair".into()),
+    };
+    Ok(cli::execute_request(&directory, request, None))
 }
 
 impl ManagementHeaders {

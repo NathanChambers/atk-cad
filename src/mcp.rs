@@ -53,12 +53,31 @@ pub(crate) fn catalog() -> Value {
         {"type":"object","additionalProperties":false,"required":["shape","center_mm","diameter_mm","z_mm"],
           "properties":{"shape":{"const":"cylinder"},"center_mm":pair,"z_mm":pair,"diameter_mm":{"type":"number","exclusiveMinimum":0}}}
     ]});
+    let operation = json!({
+        "type":"object","additionalProperties":false,"required":["op","tool"],
+        "properties":{
+            "op":{"enum":["add","subtract"]},"tool":primitive,
+            "id":session_id,
+            "datum_refs":{"type":"object","additionalProperties":false,"required":["x","y"],
+                "properties":{"x":session_id,"y":session_id}}
+        },
+        "allOf":[
+            {"if":{"anyOf":[{"required":["id"]},{"required":["datum_refs"]}]},
+                "then":{"properties":{"tool":{"properties":{"shape":{"const":"cylinder"}}}}}},
+            {"if":{"required":["datum_refs"]},"then":{"properties":{"op":{"const":"subtract"}}}}
+        ]
+    });
     tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding or subtracting millimetre primitives from a base.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["solid"],"properties":{"solid":{
             "type":"object","additionalProperties":false,"required":["name","base","operations"],"properties":{
                 "name":{"type":"string","minLength":1,"maxLength":48},"base":primitive,
-                "operations":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["op","tool"],
-                    "properties":{"op":{"enum":["add","subtract"]},"tool":primitive}}}
+                "operations":{"type":"array","maxItems":64,"items":operation},
+                "datum_edges":{"type":"array","items":{"type":"object","additionalProperties":false,
+                    "required":["id","from_mm","to_mm"],"properties":{
+                        "id":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
+                        "from_mm":point,"to_mm":point
+                    }
+                }}
             }
         }}}
     }));
@@ -105,6 +124,10 @@ pub(crate) fn catalog() -> Value {
             "List base, through-hole and component IDs and XYZ bounds in the saved model datum.",
         ),
         (
+            "list_features",
+            "List a source part's measurable features, dimensions, witness points, and CAD snap geometry.",
+        ),
+        (
             "list_sessions",
             "List saved CAD session IDs in the current project.",
         ),
@@ -124,6 +147,13 @@ pub(crate) fn catalog() -> Value {
     ] {
         tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false}}));
     }
+
+    let feature_id =
+        json!({"type":"string","minLength":1,"description":"Feature ID returned by list_features"});
+    tools.push(json!({"name":"measure_features","description":"Measure between two compatible features in a source part, such as hole center spacing or rim-to-edge clearance.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["from","to"],
+            "properties":{"from":feature_id,"to":feature_id}}
+    }));
 
     tools.push(json!({"name":"set_folder","description":"Assign the current saved model to a project browser folder. Use an empty string for Unfiled.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["folder"],

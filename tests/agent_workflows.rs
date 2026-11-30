@@ -89,3 +89,82 @@ fn malformed_batch_is_rejected_before_it_can_write() {
     assert_eq!(reply["replies"], json!([]));
     assert!(!project.0.join(".cad").exists());
 }
+
+#[test]
+fn feature_measurements_match_mcp_and_leave_the_model_unchanged() {
+    let project = TestDirectory::new();
+    let part = json!({"command":"set_part","part":{
+        "name":"Two holes","profile_mm":[[0,0],[30,0],[30,20],[0,20]],"height_mm":2,
+        "through_holes":[
+            {"center_mm":[5,5],"diameter_mm":3},
+            {"center_mm":[20,5],"diameter_mm":3}
+        ],
+        "components":[{"name":"Connector","min_mm":[27,7,2],"max_mm":[33,13,6]}]
+    }});
+    let (output, _) = run(&project.0, &[], &part);
+    assert!(output.status.success());
+    let path = project.0.join(".cad/session-default/part.json");
+    let original = fs::read(&path).unwrap();
+
+    let (output, direct) = run(&project.0, &[], &json!({"command":"list_features"}));
+    let (_, mcp) = run(
+        &project.0,
+        &["--mcp"],
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_features","arguments":{}}}),
+    );
+    assert!(output.status.success());
+    assert_eq!(direct, mcp["result"]["structuredContent"]);
+
+    let features = direct["result"]["features"].as_array().unwrap();
+    let bounds = features
+        .iter()
+        .find(|feature| feature["id"] == "part-bounds")
+        .unwrap();
+    let dimensions: Vec<_> = bounds["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dimension| dimension["value_mm"].as_f64().unwrap())
+        .collect();
+    assert_eq!(dimensions, [33.0, 20.0, 6.0]);
+    let connector = features
+        .iter()
+        .find(|feature| feature["id"] == "component-1")
+        .unwrap();
+    assert_eq!(connector["label"], "Connector");
+    assert_eq!(connector["dimensions"][2]["value_mm"], 4.0);
+
+    let hole = features
+        .iter()
+        .find(|feature| feature["id"] == "hole-1")
+        .unwrap();
+    let center = hole["snap_points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|point| point["kind"] == "center")
+        .unwrap();
+    assert_eq!(center["point_mm"], json!([5.0, 5.0, 2.0]));
+
+    for (from, expected) in [("hole-1", true), ("unknown", false)] {
+        let (output, direct) = run(
+            &project.0,
+            &[],
+            &json!({"command":"measure_features","from":from,"to":"hole-2"}),
+        );
+        let (_, mcp) = run(
+            &project.0,
+            &["--mcp"],
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"measure_features","arguments":{"from":from,"to":"hole-2"}
+            }}),
+        );
+        assert_eq!(output.status.success(), expected);
+        assert_eq!(direct, mcp["result"]["structuredContent"]);
+        assert_eq!(mcp["result"]["isError"], !expected);
+        if expected {
+            assert_eq!(direct["result"]["value_mm"], 15.0);
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
