@@ -1,0 +1,33 @@
+{
+  "command": "set_part",
+  "part": {
+    "name": "Stepped bracket",
+    "height_mm": 18,
+    "profile_mm": [
+      [
+        0,
+        0
+      ],
+      [
+        60,
+        0
+      ],
+      [
+        60,
+        22
+      ],
+      [
+        24,
+        22
+      ],
+      [
+        24,
+        44
+      ],
+      [
+        0,
+        44
+      ]
+    ]
+  }
+}

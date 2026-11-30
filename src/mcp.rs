@@ -1,0 +1,294 @@
+use crate::cli::{MAX_BATCH_COMMANDS, execute_request};
+use crate::recording::Recording;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+pub(crate) fn catalog() -> Value {
+    let mut tools = vec![json!({
+        "name":"set_part",
+        "description":"Save a polygonal extrusion with optional through holes and named component boxes. All dimensions are in millimetres.",
+        "inputSchema":{
+            "type":"object","additionalProperties":false,
+            "properties":{"part":{
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "name":{"type":"string","minLength":1,"maxLength":48},
+                    "profile_mm":{"type":"array","minItems":3,"maxItems":24,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},
+                    "height_mm":{"type":"number","exclusiveMinimum":0,"maximum":100000},
+                    "through_holes":{"type":"array","maxItems":16,"items":{"type":"object","additionalProperties":false,"properties":{
+                        "center_mm":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+                        "diameter_mm":{"type":"number","minimum":0.064}},"required":["center_mm","diameter_mm"]}},
+                    "components":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"properties":{
+                        "name":{"type":"string","minLength":1,"maxLength":48},
+                        "min_mm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+                        "max_mm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["name","min_mm","max_mm"]}}
+                },
+                "required":["name","profile_mm","height_mm"]
+            }},
+            "required":["part"]
+        }
+    })];
+
+    let pair = json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2});
+    let point = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let session_id =
+        json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
+    tools.push(json!({"name":"set_assembly","description":"Save placements of independently editable parts, solids, or subassemblies from the same project.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["assembly"],"properties":{
+            "assembly":{"type":"object","additionalProperties":false,"required":["name","items"],"properties":{
+                "name":{"type":"string","minLength":1,"maxLength":48},
+                "items":{"type":"array","minItems":1,"maxItems":32,"items":{
+                    "type":"object","additionalProperties":false,"required":["id","session"],"properties":{
+                        "id":session_id,"session":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
+                        "translation_mm":point,"rotation_deg":point
+                    }
+                }}
+            }}
+        }}
+    }));
+    let primitive = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["shape","min_mm","max_mm"],
+          "properties":{"shape":{"const":"box"},"min_mm":point,"max_mm":point,"radius_mm":{"type":"number","minimum":0}}},
+        {"type":"object","additionalProperties":false,"required":["shape","center_mm","diameter_mm","z_mm"],
+          "properties":{"shape":{"const":"cylinder"},"center_mm":pair,"z_mm":pair,"diameter_mm":{"type":"number","exclusiveMinimum":0}}}
+    ]});
+    tools.push(json!({"name":"set_solid","description":"Save an editable solid built by adding or subtracting millimetre primitives from a base.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["solid"],"properties":{"solid":{
+            "type":"object","additionalProperties":false,"required":["name","base","operations"],"properties":{
+                "name":{"type":"string","minLength":1,"maxLength":48},"base":primitive,
+                "operations":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["op","tool"],
+                    "properties":{"op":{"enum":["add","subtract"]},"tool":primitive}}}
+            }
+        }}}
+    }));
+    tools.push(json!({"name":"check_interference","description":"Check volume overlap between the current constructed solid and another saved session in the same XYZ datum.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["other_session"],
+            "properties":{"other_session":{"type":"string","minLength":1,"maxLength":64}}}
+    }));
+    tools.push(json!({"name":"inspect_fastener","description":"Look up a metric size and its nominal ISO 273 clearance holes plus ISO 4762 socket head dimensions where available.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["size"],
+            "properties":{"size":{"type":"string","minLength":1,"examples":["M2.5"]}}}
+    }));
+    let bore_reference = json!({
+        "type":"object","additionalProperties":false,"required":["session","operation"],
+        "properties":{"session":session_id,"operation":{"type":"integer","minimum":1,
+            "description":"1-based cylinder subtraction index in inspect's solid.operations"}}
+    });
+    tools.push(json!({"name":"check_fastener_join","description":"Check a socket head screw and pilot bore in two constructed parts in the same XYZ datum. Samples both bores along +Z.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["join"],"properties":{
+            "join":{"type":"object","additionalProperties":false,
+                "required":["size","clearance","receiver","seat_z_mm","interface_z_mm","screw_length_mm","min_wall_mm"],
+                "properties":{
+                    "size":{"type":"string","minLength":1,"examples":["M2.5"]},
+                    "series":{"enum":["fine","medium","coarse"],"default":"medium"},
+                    "clearance":bore_reference,"receiver":bore_reference,
+                    "seat_z_mm":{"type":"number"},"interface_z_mm":{"type":"number"},
+                    "screw_length_mm":{"type":"number","exclusiveMinimum":0},
+                    "min_wall_mm":{"type":"number","exclusiveMinimum":0}
+                }
+            }
+        }}
+    }));
+
+    for (name, description) in [
+        (
+            "inspect",
+            "Read the saved part and its overall XYZ dimensions.",
+        ),
+        (
+            "list_fasteners",
+            "List available metric fastener sizes grouped by reference standard.",
+        ),
+        (
+            "list_elements",
+            "List base, through-hole and component IDs and XYZ bounds in the saved model datum.",
+        ),
+        (
+            "list_sessions",
+            "List saved CAD session IDs in the current project.",
+        ),
+        (
+            "list_folders",
+            "List project browser folder assignments and unfiled CAD sessions.",
+        ),
+        ("list_trash", "List workspaces in project Trash."),
+        (
+            "trash_workspace",
+            "Move the current workspace and its files to Trash. Refuses workspaces used by active assemblies.",
+        ),
+        (
+            "restore_workspace",
+            "Return the current session from Trash to the project. Refuses naming conflicts or unavailable assembly sources.",
+        ),
+    ] {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false}}));
+    }
+
+    tools.push(json!({"name":"set_folder","description":"Assign the current saved model to a project browser folder. Use an empty string for Unfiled.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["folder"],
+            "properties":{"folder":{"type":"string","maxLength":240,"examples":["Pi 4B/Enclosure",""]}}}
+    }));
+
+    for (name, description, fields) in [
+        (
+            "inspect_element",
+            "Read one element's geometry, XYZ bounds and dimensions. Discover IDs with list_elements.",
+            &["id"][..],
+        ),
+        (
+            "measure_elements",
+            "Compare two elements along X, Y and Z using axis-aligned bounds. Returns signed center and edge deltas plus projected gaps and overlaps.",
+            &["from", "to"][..],
+        ),
+    ] {
+        let mut properties = serde_json::Map::new();
+        for &field in fields {
+            properties.insert(field.into(), json!({"type":"string","minLength":1,"description":"Element ID returned by list_elements"}));
+        }
+
+        tools.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","additionalProperties":false,"properties":properties,"required":fields
+        }}));
+    }
+
+    let output_path = json!({"type":"string","minLength":1,
+        "description":"Optional export path. Relative paths are resolved from the project directory."});
+    for (name, description, properties) in [
+        (
+            "export_step",
+            "Write the saved solids to a STEP AP214 file.",
+            json!({"output_path":output_path}),
+        ),
+        (
+            "export_drawing",
+            "Write a dimensioned A4 engineering drawing as SVG.",
+            json!({"output_path":output_path}),
+        ),
+        (
+            "export_stl",
+            "Write a constructed solid to STL in millimetres with its bottom on the print bed.",
+            json!({"output_path":output_path,"flip":{"type":"boolean","description":"Rotate 180 degrees around X before placing the solid on the bed"}}),
+        ),
+    ] {
+        tools.push(json!({"name":name,"description":description,
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":properties}
+        }));
+    }
+
+    tools.push(
+        json!({"name":"help","description":"List CAD commands or look up one command by name.",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "properties":{"topic":{"type":"string","minLength":1}}}
+        }),
+    );
+    tools.push(json!({"name":"batch","description":"Run commands in order in the current session. The list structure is checked before execution. Execution stops on the first error and keeps earlier successful writes.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["commands"],
+            "properties":{"commands":{"type":"array","minItems":1,"maxItems":MAX_BATCH_COMMANDS,
+                "items":{"type":"object","required":["command"],"properties":{"command":{"type":"string","minLength":1}}}}}}
+    }));
+
+    Value::Array(tools)
+}
+
+pub(crate) fn command_schema(topic: &str) -> Result<Value, String> {
+    let Value::Array(tools) = catalog() else {
+        return Err("Could not load command catalog".into());
+    };
+    tools
+        .into_iter()
+        .find(|tool| tool["name"] == topic)
+        .ok_or_else(|| {
+            format!("Unknown command '{topic}'. Call help without a topic to list commands.")
+        })
+}
+
+pub(crate) fn serve(directory: &Path, mut recorder: Option<&mut Recording>) -> Result<(), String> {
+    let catalog = catalog();
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let reply = match serde_json::from_str(&line) {
+            Ok(request) => dispatch(directory, &catalog, &request, recorder.as_deref_mut()),
+            Err(_) => Some(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+            ),
+        };
+
+        if let Some(reply) = reply {
+            writeln!(output, "{reply}")
+                .and_then(|()| output.flush())
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    Ok(())
+}
+
+fn dispatch(
+    directory: &Path,
+    catalog: &Value,
+    request: &Value,
+    recorder: Option<&mut Recording>,
+) -> Option<Value> {
+    let id = &request["id"];
+    let error =
+        |code, message| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+    if request["jsonrpc"] != "2.0" || !request["method"].is_string() {
+        return Some(error(-32600, "Invalid request"));
+    }
+
+    request.get("id")?;
+    if !id.is_string() && !id.is_i64() && !id.is_u64() {
+        return Some(error(-32600, "Invalid request ID"));
+    }
+
+    let params = &request["params"];
+    let result = match request["method"].as_str().unwrap() {
+        "initialize" => {
+            let version = match params["protocolVersion"].as_str() {
+                Some(version @ ("2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05")) => {
+                    version
+                }
+                Some(_) => "2025-11-25",
+                None => return Some(error(-32602, "Expected protocolVersion")),
+            };
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"atk-cad","version":env!("CARGO_PKG_VERSION")},
+                "instructions":"Batch commands with known inputs in one session. Split batches when later inputs depend on returned data. Use list_sessions to discover saved models and help to look up command schemas."})
+        }
+        "ping" => json!({}),
+        "tools/list" if params.get("cursor").is_none() => json!({"tools":catalog}),
+        "tools/list" => return Some(error(-32602, "Invalid cursor")),
+        "tools/call" => {
+            let name = &params["name"];
+            let known = catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == *name);
+            if !known {
+                return Some(error(-32602, "Unknown tool"));
+            }
+
+            let mut arguments = match params.get("arguments") {
+                Some(Value::Object(arguments)) => arguments.clone(),
+                Some(_) => return Some(error(-32602, "Expected an arguments object")),
+                None => serde_json::Map::new(),
+            };
+            if arguments.insert("command".into(), name.clone()).is_some() {
+                return Some(error(-32602, "Use the MCP tool name to select the command"));
+            }
+
+            let reply = execute_request(directory, Value::Object(arguments), recorder);
+            json!({"content":[{"type":"text","text":reply.to_string()}],
+                "structuredContent":reply,"isError":reply["ok"] == false})
+        }
+        _ => return Some(error(-32601, "Method not found")),
+    };
+
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}

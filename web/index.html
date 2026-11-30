@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>CAD workspace</title>
+    <link rel="stylesheet" href="/viewer.css">
+    <script type="module" src="/viewer.js"></script>
+</head>
+<body>
+    <main id="viewer">
+        <canvas id="model" tabindex="0" aria-label="3D part. Use arrow keys to orbit, Shift with arrow keys to pan, and plus or minus to zoom." aria-describedby="controls"></canvas>
+        <header>
+            <div class="workspace" aria-label="CAD workspace">
+                <button id="workspace-open" type="button" class="icon-control" aria-label="Browse project" aria-haspopup="dialog" aria-controls="workspace-picker" aria-keyshortcuts="Control+p Meta+p" title="Browse project (Ctrl+P)">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5h6l2 2h10v12H3Z"/></svg>
+                </button>
+                <div class="workspace-info">
+                    <span id="workspace-path">Loading workspace…</span>
+                    <span id="part-info"></span>
+                </div>
+            </div>
+            <div class="control-group camera-views" role="group" aria-label="Camera views">
+                <button type="button" class="icon-control" data-view="iso" aria-label="Isometric view" title="Isometric view" aria-pressed="true" disabled>
+                    <img src="/icons/camera-isometric.svg" width="22" height="22" alt="" draggable="false">
+                </button>
+                <button type="button" class="icon-control" data-view="perspective" aria-label="Perspective view" title="Perspective view" aria-pressed="false" disabled>
+                    <img src="/icons/camera-perspective.svg" width="22" height="22" alt="" draggable="false">
+                </button>
+                <button type="button" class="icon-control" data-view="front" aria-label="Front view" title="Front view" aria-pressed="false" disabled>
+                    <img src="/icons/camera-front.svg" width="22" height="22" alt="" draggable="false">
+                </button>
+                <button type="button" class="icon-control" data-view="top" aria-label="Top view" title="Top view" aria-pressed="false" disabled>
+                    <img src="/icons/camera-top.svg" width="22" height="22" alt="" draggable="false">
+                </button>
+                <button type="button" class="icon-control" data-view="right" aria-label="Right view" title="Right view" aria-pressed="false" disabled>
+                    <img src="/icons/camera-right.svg" width="22" height="22" alt="" draggable="false">
+                </button>
+                <button id="fit" type="button" class="icon-control" aria-label="Fit to view" title="Fit to view" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+                </button>
+            </div>
+            <div class="control-group header-actions" role="group" aria-label="Workspace tools">
+                <button id="assembly-toggle" type="button" class="icon-control" aria-label="Assembly parts" title="Assembly parts" aria-controls="assembly-panel" aria-expanded="false" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg>
+                </button>
+                <button id="drawing-open" type="button" class="icon-control" popovertarget="drawing-popover" aria-label="Engineering drawing" title="Engineering drawing" disabled>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5Z"/><path d="M14 3v5h5M8 12h8m-8 4h6"/></svg>
+                </button>
+            </div>
+        </header>
+
+        <p id="status" role="status">Loading saved parts…</p>
+        <aside id="assembly-panel" aria-label="Assembly parts" hidden>
+            <div class="assembly-heading">
+                <h2>Assembly</h2>
+                <button id="show-all-parts" type="button" disabled>Show all</button>
+            </div>
+            <ul id="assembly-items"></ul>
+            <div class="assembly-actions">
+                <span id="part-origin" aria-live="polite"></span>
+                <button id="frame-part" type="button" title="Center the view on the selected part" disabled>Frame part</button>
+                <a id="open-source-part" target="_blank" rel="noopener" hidden>Open part</a>
+            </div>
+        </aside>
+        <footer><span id="controls">Drag to orbit · Right-drag to pan · Scroll to zoom</span></footer>
+
+        <dialog id="workspace-picker" aria-labelledby="project-browser-title">
+            <div class="library-heading">
+                <h2 id="project-browser-title">Project browser</h2>
+                <button id="library-close" type="button" class="icon-control" aria-label="Close project browser" title="Close">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="library-toolbar">
+                <label class="library-search">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
+                    <input id="workspace-search" type="text" role="combobox" aria-label="Search saved models" aria-controls="workspace-results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Search by name or ID" autofocus>
+                </label>
+                <select id="library-kind" aria-label="Asset type">
+                    <option value="">All types</option>
+                    <option value="part">Parts</option>
+                    <option value="assembly">Assemblies</option>
+                </select>
+                <div class="library-modes" role="group" aria-label="Browser layout">
+                    <button type="button" class="icon-control" data-layout="grid" aria-label="Thumbnail grid" title="Thumbnail grid" aria-pressed="true">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg>
+                    </button>
+                    <button type="button" class="icon-control" data-layout="list" aria-label="Compact list" title="Compact list" aria-pressed="false">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>
+                    </button>
+                </div>
+            </div>
+            <div class="library-body">
+                <nav class="library-folders" aria-label="Project folders">
+                    <h3>Folders</h3>
+                    <div id="library-folders"></div>
+                    <select id="library-folder-select" aria-label="Folder"></select>
+                </nav>
+                <div class="library-main">
+                    <nav class="library-breadcrumbs" aria-label="Current folder"></nav>
+                    <div id="workspace-results" role="listbox" aria-label="Saved models" data-layout="grid"></div>
+                    <p id="workspace-empty" role="status" hidden></p>
+                </div>
+                <aside class="library-details" aria-label="Selected model" hidden>
+                    <div class="library-detail-preview"><img alt="" width="280" height="176"></div>
+                    <div class="library-detail-name"></div>
+                    <div class="library-detail-id"></div>
+                    <div class="library-reference-details">
+                        <h3>Used in</h3>
+                        <ul class="library-uses"></ul>
+                    </div>
+                    <div class="library-actions">
+                        <details class="library-folder-editor">
+                            <summary>Move to folder</summary>
+                            <form id="library-folder-form">
+                                <label for="library-folder-input">Folder path</label>
+                                <input id="library-folder-input" autocomplete="off" spellcheck="false" placeholder="Parts/Fasteners" list="library-folder-options">
+                                <datalist id="library-folder-options"></datalist>
+                                <button type="submit" id="library-move">Move</button>
+                            </form>
+                        </details>
+                        <button id="library-trash" type="button">Move to Trash</button>
+                    </div>
+                </aside>
+            </div>
+            <div class="library-footer">
+                <div class="library-footer-status">
+                    <span id="library-count" role="status"></span>
+                    <span id="library-message" role="status" hidden></span>
+                </div>
+                <button id="library-open" type="button" disabled>Open model</button>
+            </div>
+            <template id="library-folder-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v12H3Z"/></svg>
+            </template>
+        </dialog>
+
+        <section id="drawing-popover" popover aria-labelledby="drawing-title">
+            <div class="drawing-heading">
+                <h2 id="drawing-title">Engineering drawing</h2>
+                <button type="button" class="icon-control" popovertarget="drawing-popover" popovertargetaction="hide" aria-label="Close drawing" title="Close drawing" autofocus>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="drawing-sheet"><img id="sheet" alt="Dimensioned top, front, and right views of the current part"></div>
+        </section>
+    </main>
+</body>
+</html>

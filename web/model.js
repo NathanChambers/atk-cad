@@ -1,0 +1,416 @@
+const vertexSource = `
+    attribute vec3 position;
+    attribute vec3 normal;
+    attribute vec3 bodyColor;
+    uniform vec3 right;
+    uniform vec3 up;
+    uniform vec3 eye;
+    uniform vec3 target;
+    uniform vec2 scale;
+    uniform float perspective;
+    varying vec3 surfaceNormal;
+    varying vec3 surfaceColor;
+
+    void main() {
+        vec3 relative = position - target;
+        vec2 screen = vec2(dot(relative, right), dot(relative, up)) * scale;
+        if (perspective > 0.0) {
+            float w = 1.0 - dot(relative, eye) * perspective;
+            // Keep the near plane at a fixed distance from the eye as the target moves.
+            gl_Position = vec4(screen, w - perspective, w);
+        } else {
+            // Pan changes framing while the clip range stays centered on the part.
+            gl_Position = vec4(screen, -dot(position, eye) * 0.5, 1.0);
+        }
+        surfaceNormal = normal;
+        surfaceColor = bodyColor;
+    }
+`;
+
+const fragmentSource = `
+    precision mediump float;
+    varying vec3 surfaceNormal;
+    varying vec3 surfaceColor;
+    uniform bool edges;
+
+    void main() {
+        vec3 color = vec3(0.10, 0.21, 0.29);
+        if (!edges) {
+            vec3 light = normalize(vec3(0.35, -0.55, 0.85));
+            float intensity = 0.54 + 0.46 * max(dot(surfaceNormal, light), 0.0);
+            color = surfaceColor * intensity;
+        }
+        gl_FragColor = vec4(color, 1.0);
+    }
+`;
+
+const angles = {
+    iso: [-Math.PI / 4, Math.atan(Math.SQRT1_2)],
+    front: [-Math.PI / 2, 0],
+    top: [-Math.PI / 2, Math.PI / 2],
+    right: [0, 0],
+};
+
+export class ModelView {
+    constructor(canvas, orbitChanged, itemPicked) {
+        const gl = canvas.getContext('webgl', { alpha: true, antialias: true });
+        if (!gl) throw new Error('WebGL is unavailable in this browser.');
+
+        this.canvas = canvas;
+        this.gl = gl;
+        this.shader = linkProgram(gl);
+        this.faceBuffer = gl.createBuffer();
+        this.edgeBuffer = gl.createBuffer();
+        this.faceCount = 0;
+        this.edgeCount = 0;
+        this.drag = null;
+        this.zoom = 1;
+        this.target = [0, 0, 0];
+        this.perspective = false;
+        this.items = [];
+        this.hiddenItems = new Set();
+        this.selectedItem = null;
+        this.bounds = { center: [0, 0, 0], extent: 1 };
+        [this.yaw, this.pitch] = angles.iso;
+
+        this.position = gl.getAttribLocation(this.shader, 'position');
+        this.normal = gl.getAttribLocation(this.shader, 'normal');
+        this.bodyColor = gl.getAttribLocation(this.shader, 'bodyColor');
+        const uniformNames = ['right', 'up', 'eye', 'target', 'scale', 'perspective', 'edges'];
+        this.uniform = Object.fromEntries(uniformNames.map(name => [name, gl.getUniformLocation(this.shader, name)]));
+
+        gl.useProgram(this.shader);
+        gl.enable(gl.DEPTH_TEST);
+        gl.enable(gl.CULL_FACE);
+        gl.depthFunc(gl.LEQUAL);
+        gl.clearColor(0, 0, 0, 0);
+
+        this.resize = new ResizeObserver(() => this.draw());
+        this.resize.observe(canvas);
+        this.bindControls(orbitChanged, itemPicked);
+    }
+
+    setMesh(mesh, keepCamera = false) {
+        this.setMeshes(mesh ? [{ id: null, mesh }] : [], keepCamera);
+    }
+
+    setMeshes(items, keepCamera, hidden = new Set(), selected = null) {
+        const target = this.target.map((value, axis) => this.bounds.center[axis] + value * this.bounds.extent);
+        const available = items.filter(item => item.mesh);
+        this.bounds = meshBounds(available);
+        this.items = available.map(({ id, mesh }) => {
+            const vertices = mesh.vertices.map(vertex => this.normalizedPoint(vertex));
+            return { id, mesh, vertices };
+        });
+
+        this.target = keepCamera ? this.normalizedPoint(target) : [0, 0, 0];
+        this.setPresentation(hidden, selected);
+    }
+
+    setPresentation(hidden, selected) {
+        this.hiddenItems = new Set(hidden);
+        this.selectedItem = selected;
+        this.uploadMeshes();
+    }
+
+    uploadMeshes() {
+        const faces = [];
+        const edges = [];
+        for (const { id, mesh, vertices } of this.items) {
+            if (this.hiddenItems.has(id)) continue;
+
+            const primaryCount = mesh.primary_triangles ?? mesh.triangles.length;
+            const primaryColor = primaryCount < mesh.triangles.length ? [0.34, 0.72, 0.59] : [0.45, 0.75, 0.88];
+            const componentColor = [0.76, 0.79, 0.83];
+            const selectedColor = [0.99, 0.73, 0.39];
+            const isSelected = id !== null && matchesPlacement(id, this.selectedItem);
+            for (const [index, triangle] of mesh.triangles.entries()) {
+                const [a, b, c] = triangle.map(index => vertices[index]);
+                const normal = triangleNormal(a, b, c);
+                const bodyColor = index < primaryCount ? primaryColor : componentColor;
+                const color = isSelected ? selectedColor : bodyColor;
+                for (const vertex of [a, b, c]) faces.push(...vertex, ...normal, ...color);
+            }
+
+            for (const [a, b] of mesh.edges) edges.push(...vertices[a], ...vertices[b]);
+        }
+
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.faceBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(faces), gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(edges), gl.STATIC_DRAW);
+
+        this.faceCount = faces.length / 9;
+        this.edgeCount = edges.length / 3;
+        this.draw();
+    }
+
+    normalizedPoint(point) {
+        const { center, extent } = this.bounds;
+        return point.map((value, axis) => (value - center[axis]) / extent);
+    }
+
+    framePart(id) {
+        const matches = this.items.filter(item => matchesPlacement(item.id, id));
+        if (!matches.length) return;
+
+        const { center } = meshBounds(matches);
+        this.target = this.normalizedPoint(center);
+        this.draw();
+    }
+
+    setView(view) {
+        this.perspective = view === 'perspective';
+        if (!this.perspective) [this.yaw, this.pitch] = angles[view];
+        this.draw();
+    }
+
+    fit() {
+        this.zoom = 1;
+        this.target = [0, 0, 0];
+        this.draw();
+    }
+
+    bindControls(orbitChanged, itemPicked) {
+        const canvas = this.canvas;
+        canvas.addEventListener('contextmenu', event => event.preventDefault());
+        canvas.addEventListener('pointerdown', event => {
+            if (event.button < 0 || event.button > 2 || this.drag || this.faceCount === 0) return;
+            event.preventDefault();
+            canvas.focus({ preventScroll: true });
+            canvas.setPointerCapture(event.pointerId);
+            this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+        });
+        canvas.addEventListener('pointermove', event => {
+            if (this.drag?.id !== event.pointerId) return;
+            const dx = event.clientX - this.drag.x;
+            const dy = event.clientY - this.drag.y;
+            if (dx === 0 && dy === 0) return;
+            if (!this.drag.moved && event.buttons === 1 && !event.shiftKey && Math.hypot(dx, dy) < 3) return;
+
+            this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: true };
+            if ((event.buttons & 6) !== 0 || event.shiftKey) {
+                this.pan(dx, dy);
+                return;
+            }
+
+            this.orbit(-dx * 0.008, dy * 0.008);
+            orbitChanged();
+        });
+        canvas.addEventListener('pointerup', event => {
+            if (this.drag?.id !== event.pointerId || this.drag.moved || event.button !== 0 || event.shiftKey) return;
+            if (this.items.some(item => item.id !== null)) itemPicked(this.pickItem(event.clientX, event.clientY));
+        });
+        canvas.addEventListener('lostpointercapture', event => {
+            if (this.drag?.id === event.pointerId) this.drag = null;
+        });
+        canvas.addEventListener('wheel', event => {
+            if (this.faceCount === 0 || event.ctrlKey) return;
+            event.preventDefault();
+            const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 320 : 1;
+            this.zoomBy(Math.exp(-event.deltaY * unit * 0.0016));
+        }, { passive: false });
+        canvas.addEventListener('keydown', event => {
+            if (this.faceCount === 0) return;
+            const keys = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+            if (Object.hasOwn(keys, event.key)) {
+                event.preventDefault();
+                const [x, y] = keys[event.key];
+                if (event.shiftKey) {
+                    this.pan(x * 24, y * 24);
+                    return;
+                }
+
+                this.orbit(-x * 0.12, y * 0.12);
+                orbitChanged();
+            } else if (['+', '=', '-'].includes(event.key)) {
+                event.preventDefault();
+                this.zoomBy(event.key === '-' ? 1 / 1.18 : 1.18);
+            }
+        });
+    }
+
+    orbit(yaw, pitch) {
+        this.yaw += yaw;
+        this.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, this.pitch + pitch));
+        this.draw();
+    }
+
+    zoomBy(factor) {
+        this.zoom = Math.max(0.2, Math.min(12, this.zoom * factor));
+        this.draw();
+    }
+
+    pan(dx, dy) {
+        const { clientWidth, clientHeight } = this.canvas;
+        const pixels = Math.max(1, Math.min(clientWidth, clientHeight));
+        const unitsPerPixel = 2 / this.viewExtent(pixels);
+        const { right, up } = this.cameraAxes();
+        this.target = this.target.map((value, axis) => value + (up[axis] * dy - right[axis] * dx) * unitsPerPixel);
+        this.draw();
+    }
+
+    viewExtent(pixels) {
+        return pixels * 0.98 * this.zoom;
+    }
+
+    perspectiveStrength() {
+        return this.perspective ? 1 / (3 + Math.hypot(...this.target)) : 0;
+    }
+
+    cameraAxes() {
+        const yawSin = Math.sin(this.yaw);
+        const yawCos = Math.cos(this.yaw);
+        const pitchSin = Math.sin(this.pitch);
+        const pitchCos = Math.cos(this.pitch);
+        return {
+            right: [-yawSin, yawCos, 0],
+            up: [-pitchSin * yawCos, -pitchSin * yawSin, pitchCos],
+            eye: [pitchCos * yawCos, pitchCos * yawSin, pitchSin],
+        };
+    }
+
+    pickItem(clientX, clientY) {
+        const rect = this.canvas.getBoundingClientRect();
+        const { right, up, eye } = this.cameraAxes();
+        const perspective = this.perspectiveStrength();
+        const extent = this.viewExtent(Math.min(rect.width, rect.height));
+        const x = 2 * (clientX - rect.left - rect.width / 2) / extent;
+        const y = -2 * (clientY - rect.top - rect.height / 2) / extent;
+        let hit = null;
+        let nearest = -Infinity;
+        for (const { id, mesh, vertices } of this.items) {
+            if (this.hiddenItems.has(id)) continue;
+
+            const projected = vertices.map(vertex => {
+                const relative = vertex.map((value, axis) => value - this.target[axis]);
+                const depth = dot(relative, eye);
+                const magnification = 1 / (1 - depth * perspective);
+                return [dot(relative, right) * magnification, dot(relative, up) * magnification, perspective ? magnification : depth];
+            });
+            for (const triangle of mesh.triangles) {
+                const [a, b, c] = triangle.map(index => projected[index]);
+                const depth = triangleDepth(x, y, a, b, c);
+                if (depth > nearest) {
+                    nearest = depth;
+                    hit = id;
+                }
+            }
+        }
+
+        return hit;
+    }
+
+    draw() {
+        const { canvas, gl, uniform } = this;
+        const ratio = Math.min(window.devicePixelRatio || 1, 2);
+        const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
+        const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
+        if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+        }
+
+        gl.viewport(0, 0, width, height);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        if (this.faceCount === 0) return;
+
+        const extent = this.viewExtent(Math.min(width, height));
+        const { right, up, eye } = this.cameraAxes();
+        gl.uniform3fv(uniform.right, right);
+        gl.uniform3fv(uniform.up, up);
+        gl.uniform3fv(uniform.eye, eye);
+        gl.uniform3fv(uniform.target, this.target);
+        gl.uniform2f(uniform.scale, extent / width, extent / height);
+        gl.uniform1f(uniform.perspective, this.perspectiveStrength());
+
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.faceBuffer);
+        gl.enableVertexAttribArray(this.position);
+        gl.enableVertexAttribArray(this.normal);
+        gl.enableVertexAttribArray(this.bodyColor);
+        gl.vertexAttribPointer(this.position, 3, gl.FLOAT, false, 36, 0);
+        gl.vertexAttribPointer(this.normal, 3, gl.FLOAT, false, 36, 12);
+        gl.vertexAttribPointer(this.bodyColor, 3, gl.FLOAT, false, 36, 24);
+        gl.uniform1i(uniform.edges, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, this.faceCount);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeBuffer);
+        gl.vertexAttribPointer(this.position, 3, gl.FLOAT, false, 0, 0);
+        gl.disableVertexAttribArray(this.normal);
+        gl.disableVertexAttribArray(this.bodyColor);
+        gl.uniform1i(uniform.edges, 1);
+        gl.drawArrays(gl.LINES, 0, this.edgeCount);
+    }
+}
+
+function matchesPlacement(id, selection) {
+    return id !== null && selection !== null && (id === selection || id.startsWith(selection + '/'));
+}
+
+function meshBounds(items) {
+    if (!items.length) return { center: [0, 0, 0], extent: 1 };
+
+    const minimum = [Infinity, Infinity, Infinity];
+    const maximum = [-Infinity, -Infinity, -Infinity];
+    for (const { mesh } of items) {
+        for (const vertex of mesh.vertices) {
+            for (let axis = 0; axis < 3; axis += 1) {
+                minimum[axis] = Math.min(minimum[axis], vertex[axis]);
+                maximum[axis] = Math.max(maximum[axis], vertex[axis]);
+            }
+        }
+    }
+
+    const center = minimum.map((value, axis) => (value + maximum[axis]) / 2);
+    const extent = Math.max(...maximum.map((value, axis) => value - minimum[axis]));
+    return { center, extent: extent || 1 };
+}
+
+function triangleDepth(x, y, a, b, c) {
+    const bx = b[0] - a[0];
+    const by = b[1] - a[1];
+    const cx = c[0] - a[0];
+    const cy = c[1] - a[1];
+    const area = bx * cy - by * cx;
+    if (area <= 1e-15) return -Infinity;
+
+    const offsetX = x - a[0];
+    const offsetY = y - a[1];
+    const u = (offsetX * cy - offsetY * cx) / area;
+    const v = (bx * offsetY - by * offsetX) / area;
+    if (u < 0 || v < 0 || u + v > 1) return -Infinity;
+
+    return a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]);
+}
+
+function dot(a, b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function triangleNormal(a, b, c) {
+    const [x, y, z] = b.map((value, axis) => value - a[axis]);
+    const [u, v, w] = c.map((value, axis) => value - a[axis]);
+    const normal = [y * w - z * v, z * u - x * w, x * v - y * u];
+    const length = Math.hypot(...normal) || 1;
+    return normal.map(value => value / length);
+}
+
+function linkProgram(gl) {
+    const program = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+        gl.attachShader(program, shader);
+        gl.deleteShader(shader);
+    }
+
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    return program;
+}
