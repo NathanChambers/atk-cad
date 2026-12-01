@@ -1,4 +1,5 @@
 import { ModelView } from './model.js';
+import { AnalysisPreview } from './analysis.js';
 import { AssemblyInteraction } from './interact.js';
 import { annotationDepthToleranceMm, dimensionGraphics, MeasurementOverlay, valueLabel } from './measure.js';
 import { ProjectBrowser } from './project-browser.js';
@@ -26,6 +27,11 @@ const canvas = document.querySelector('#model');
 const assemblyToggle = document.querySelector('#assembly-toggle');
 const assemblyPanel = document.querySelector('#assembly-panel');
 const assemblyList = document.querySelector('#assembly-items');
+const displayGroupsPanel = document.querySelector('#display-groups');
+const displayGroupList = document.querySelector('#display-group-list');
+const displayGroupForm = document.querySelector('#display-group-form');
+const displayGroupName = document.querySelector('#display-group-name');
+const saveDisplayGroup = document.querySelector('#save-display-group');
 const showAllParts = document.querySelector('#show-all-parts');
 const framePart = document.querySelector('#frame-part');
 const partOrigin = document.querySelector('#part-origin');
@@ -37,6 +43,7 @@ let selected = initialLocation.searchParams.get('session');
 let pendingPlacement = initialLocation.searchParams.get('item');
 let shown = null;
 let loaded = null;
+let loadedStamp = null;
 let loadedModel = null;
 let loadedParameters = null;
 let parameterOverlayOpen = false;
@@ -53,9 +60,13 @@ let interaction = null;
 let modelError = null;
 let viewRevision = 0;
 let isAssembly = false;
+let analysis = null;
 let assemblyItems = [];
 let assemblyRows = new Map();
 const hiddenItems = new Set();
+let visibilityKey = null;
+let displayGroups = [];
+let displayGroupButtons = [];
 const expandedItems = new Set();
 let selectedItem = null;
 const projectBrowser = new ProjectBrowser(workspacePicker, selectWorkspace);
@@ -68,9 +79,16 @@ try {
     measurement = new MeasurementOverlay(model);
     model.measurement = measurement;
     interaction = new AssemblyInteraction(model, active => {
-        if (active) closeParameters();
+        if (active) {
+            analysis?.clear();
+            closeParameters();
+        }
         applyAssemblyPresentation();
     });
+    analysis = new AnalysisPreview(model, () => {
+        interaction.close();
+        closeParameters();
+    }, updateMeasurement);
     model.interaction = interaction;
 } catch (error) {
     modelError = error.message;
@@ -117,8 +135,28 @@ fit.addEventListener('click', () => model.fit());
 assemblyToggle.addEventListener('click', () => showAssemblyPanel(assemblyPanel.hidden));
 showAllParts.addEventListener('click', () => {
     hiddenItems.clear();
+    saveAssemblyVisibility();
     applyAssemblyPresentation();
 });
+displayGroupForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const name = displayGroupName.value.trim();
+    if (!name || !hiddenItems.size) return;
+
+    const existing = displayGroups.find(group => group.name.toLowerCase() === name.toLowerCase());
+    if (existing) {
+        displayGroupName.setCustomValidity('Choose a different display group name.');
+        displayGroupName.reportValidity();
+        return;
+    }
+
+    displayGroups.push({ name, members: [...hiddenItems] });
+    displayGroupName.value = '';
+    saveAssemblyVisibility();
+    renderDisplayGroups();
+    updateDisplayGroups();
+});
+displayGroupName.addEventListener('input', () => displayGroupName.setCustomValidity(''));
 framePart.addEventListener('click', () => {
     if (!modelError) model.framePart(selectedItem);
 });
@@ -185,7 +223,10 @@ function focusPlacement(id) {
     }
     showAssemblyPanel(true);
     selectItem(id);
-    if (revealed && alreadySelected) applyAssemblyPresentation();
+    if (revealed) {
+        saveAssemblyVisibility();
+        if (alreadySelected) applyAssemblyPresentation();
+    }
     if (!modelError) model?.framePart(id);
 }
 
@@ -205,14 +246,18 @@ function showAssemblyPanel(open) {
     assemblyToggle.setAttribute('aria-expanded', String(open));
 }
 
-function setAssemblyItems(items, changedWorkspace, tree) {
+function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
     isAssembly = Boolean(items);
     assemblyItems = items ?? [];
     const ids = new Set(assemblyItems.map(item => item.id));
+    const key = items && projectKey ? 'atk-cad:visibility:' + projectKey + ':' + shown : null;
     if (changedWorkspace) {
-        hiddenItems.clear();
         expandedItems.clear();
         selectedItem = null;
+    }
+    if (visibilityKey !== key || changedWorkspace) {
+        restoreAssemblyVisibility(key);
+        renderDisplayGroups();
     }
     for (const id of hiddenItems) {
         if (!ids.has(id)) hiddenItems.delete(id);
@@ -265,6 +310,7 @@ function createAssemblyRow(item, depth) {
         } else {
             for (const id of partIds) hiddenItems.add(id);
         }
+        saveAssemblyVisibility();
         applyAssemblyPresentation();
     });
 
@@ -323,10 +369,92 @@ function applyAssemblyPresentation() {
     updateMeasurement();
 }
 
+function restoreAssemblyVisibility(key) {
+    visibilityKey = key;
+    hiddenItems.clear();
+    displayGroups = [];
+    displayGroupName.value = '';
+    displayGroupName.setCustomValidity('');
+    if (!key) return;
+
+    try {
+        const saved = JSON.parse(localStorage.getItem(key));
+        if (Array.isArray(saved?.hidden)) {
+            for (const id of saved.hidden) {
+                if (typeof id === 'string') hiddenItems.add(id);
+            }
+        }
+        if (Array.isArray(saved?.groups)) {
+            displayGroups = saved.groups.filter(group => typeof group?.name === 'string'
+                && Array.isArray(group.members) && group.members.every(id => typeof id === 'string'));
+        }
+    } catch {
+        // The viewer also works when storage is unavailable or invalid.
+    }
+}
+
+function saveAssemblyVisibility() {
+    if (!visibilityKey) return;
+
+    try {
+        localStorage.setItem(visibilityKey, JSON.stringify({ hidden: [...hiddenItems], groups: displayGroups }));
+    } catch {
+        // Preserve the current view if browser storage is unavailable.
+    }
+}
+
+function renderDisplayGroups() {
+    displayGroupButtons = displayGroups.map(group => {
+        const row = document.createElement('div');
+        row.className = 'display-group-row';
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.addEventListener('click', () => {
+            const members = availableGroupMembers(group);
+            const hidden = members.every(id => hiddenItems.has(id));
+            for (const id of members) {
+                if (hidden) hiddenItems.delete(id);
+                else hiddenItems.add(id);
+            }
+            saveAssemblyVisibility();
+            applyAssemblyPresentation();
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', 'Remove group ' + group.name);
+        remove.addEventListener('click', () => {
+            displayGroups = displayGroups.filter(item => item !== group);
+            saveAssemblyVisibility();
+            renderDisplayGroups();
+            updateDisplayGroups();
+            displayGroupsPanel.querySelector('summary').focus();
+        });
+        row.append(toggle, remove);
+        return { row, toggle, group };
+    });
+    displayGroupList.replaceChildren(...displayGroupButtons.map(item => item.row));
+}
+
+function availableGroupMembers(group) {
+    const current = new Set(assemblyItems.filter(item => item.mesh).map(item => item.id));
+    return group.members.filter(id => current.has(id));
+}
+
+function updateDisplayGroups() {
+    saveDisplayGroup.disabled = !hiddenItems.size;
+    for (const { toggle, group } of displayGroupButtons) {
+        const members = availableGroupMembers(group);
+        const hidden = members.every(id => hiddenItems.has(id));
+        toggle.disabled = !members.length;
+        toggle.textContent = (hidden ? 'Show ' : 'Hide ') + group.name;
+    }
+}
+
 function updateMeasurement() {
     if (!measurement) return;
 
-    const available = Boolean(shown) && !modelError && !interaction?.active;
+    const available = Boolean(shown) && !modelError && !interaction?.active && !analysis?.active;
     measurement.setAvailable(available);
     if (!available) {
         measurement.setTarget(null, 'Open a part to measure its features.');
@@ -344,7 +472,7 @@ function updateMeasurement() {
         return;
     }
 
-    measurement.setTarget({ key: viewRevision + '/' + leaf.id, session: leaf.session, placement: leaf.id, transform: leaf.transform });
+    measurement.setTarget({ key: viewRevision + '/' + leaf.id, session: leaf.session, assembly: shown, placement: leaf.id, transform: leaf.transform });
 }
 
 function updateAssemblyControls() {
@@ -372,6 +500,7 @@ function updateAssemblyControls() {
     }
 
     showAllParts.disabled = hiddenItems.size === 0;
+    updateDisplayGroups();
     framePart.disabled = !selected?.partIds.length || Boolean(modelError);
     const item = selected?.item;
     partOrigin.textContent = item ? 'Origin (' + item.origin_mm.join(', ') + ') mm' : '';
@@ -583,9 +712,11 @@ function parameterFormula(definition, nested = false) {
 }
 
 function clearPart(message) {
+    analysis?.setTarget(null);
     shown = null;
     interaction?.setTarget(null);
     loaded = null;
+    loadedStamp = null;
     loadedModel = null;
     standaloneDependencies = [];
     standaloneParameterGeometry = [];
@@ -622,12 +753,16 @@ async function refresh() {
             return;
         }
 
-        const response = await fetch('/api/view?session=' + encodeURIComponent(selected), options);
+        const query = new URLSearchParams({ session: selected });
+        if (shown === selected && loadedStamp) query.set('known', loadedStamp);
+        const response = await fetch('/api/view?' + query, options);
+        if (response.status === 204) return;
         const data = await response.text();
         if (controller.signal.aborted) return;
 
         const { parameters = [], ...part } = JSON.parse(data);
         if (!response.ok) throw new Error(part.error || 'Could not read the saved part.');
+        loadedStamp = response.headers.get('X-CAD-View-Revision');
         if (shown === selected && loaded === data) return;
 
         setParameters(parameters);
@@ -640,6 +775,7 @@ async function refresh() {
         }
 
         loadedModel = modelData;
+        analysis?.setTarget(null);
         interaction?.setTarget(null);
         if (changedWorkspace && drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
         if (changedWorkspace) closeParameters();
@@ -650,7 +786,7 @@ async function refresh() {
         partInfo.title = partInfo.textContent;
         standaloneDependencies = part.mesh ? (part.parameter_dependencies ?? []) : [];
         standaloneParameterGeometry = part.mesh ? (part.parameter_geometry ?? []) : [];
-        setAssemblyItems(part.assembly_items, changedWorkspace, part.assembly_tree);
+        setAssemblyItems(part.assembly_items, changedWorkspace, part.assembly_tree, part.project_key);
 
         if (!modelError) {
             if (changedWorkspace) {
@@ -674,6 +810,7 @@ async function refresh() {
             interaction?.setTarget(shown, part.joints, part.pose, labels, part.revision);
         }
 
+        if (!modelError && part.assembly_items) analysis?.setTarget(shown, part.revision, part.assembly_items);
         drawingSvg = part.drawing_svg;
         drawingTitle.textContent = part.name + ' · Engineering drawing';
         drawingOpen.disabled = !drawingSvg;

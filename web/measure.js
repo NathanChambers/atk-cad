@@ -110,7 +110,7 @@ export class MeasurementOverlay {
         const request = new AbortController();
         this.featureRequest = request;
         try {
-            const { features } = await getMeasurement(this.target.session, request.signal);
+            const { features } = await getMeasurement(this.target, request.signal);
             if (request.signal.aborted) return;
 
             this.features = new Map(features.map(feature => [feature.id, feature]));
@@ -518,8 +518,9 @@ export class MeasurementOverlay {
     }
 }
 
-async function getMeasurement(session, signal) {
-    const query = new URLSearchParams({ session });
+async function getMeasurement(target, signal) {
+    const query = new URLSearchParams({ session: target.assembly ?? target.session });
+    if (target.assembly) query.set('placement', target.placement);
 
     const response = await fetch('/api/measure?' + query, { signal });
     const data = await response.json();

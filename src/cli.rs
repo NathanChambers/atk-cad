@@ -76,9 +76,11 @@ enum Command {
     RunChecks {
         id: Option<String>,
     },
+    AnalysisSnapshot,
     CheckAssemblyClearance {
         #[serde(default)]
         pose: BTreeMap<String, f64>,
+        scopes: Option<crate::assembly::ClearanceScopes>,
     },
     CheckMotion {
         joint: String,
@@ -114,10 +116,13 @@ enum Command {
         from: String,
         to: String,
     },
-    ListFeatures,
+    ListFeatures {
+        placement: Option<String>,
+    },
     MeasureFeatures {
         from: String,
         to: String,
+        placement: Option<String>,
     },
     ExportStep {
         output_path: Option<PathBuf>,
@@ -550,10 +555,25 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             let assembly = load_assembly(&model_path)?;
             checks::run(&assembly, project, &parameters, id.as_deref())
         }
-        Command::CheckAssemblyClearance { pose } => {
+        Command::AnalysisSnapshot => {
+            let project = project_directory(directory)?;
+            let session = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("session-"))
+                .ok_or("Expected a session directory")?;
+            crate::external_analysis::snapshot(project, session)
+        }
+        Command::CheckAssemblyClearance { pose, scopes } => {
             let project = project_directory(directory)?;
             let parameters = Parameters::load(project)?;
-            load_assembly(&model_path)?.check_assembly_clearance(project, &parameters, &pose)
+            let assembly = load_assembly(&model_path)?;
+            match scopes {
+                Some(scopes) => {
+                    assembly.check_scoped_clearance(project, &parameters, &pose, &scopes)
+                }
+                None => assembly.check_assembly_clearance(project, &parameters, &pose),
+            }
         }
         Command::CheckMotion { joint, pose } => {
             let project = project_directory(directory)?;
@@ -605,9 +625,18 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::MeasureElements { from, to } => {
             query::measure(&load_part(&model_path)?, &from, &to)
         }
-        Command::ListFeatures => measurement::list(&load_model(&model_path)?),
-        Command::MeasureFeatures { from, to } => {
-            measurement::measure(&load_model(&model_path)?, &from, &to)
+        Command::ListFeatures { placement } => measurement::list(&measurement_model(
+            directory,
+            &model_path,
+            placement.as_deref(),
+        )?),
+        Command::MeasureFeatures {
+            from,
+            to,
+            placement,
+        } => {
+            let model = measurement_model(directory, &model_path, placement.as_deref())?;
+            measurement::measure(&model, &from, &to)
         }
         Command::ExportStep { output_path } => {
             let path = export_path(directory, output_path, "part.step", &["step", "stp"])?;
@@ -688,6 +717,19 @@ fn export_path(
     Ok(project_directory(directory)?.join(output_path))
 }
 
+fn measurement_model(
+    directory: &Path,
+    path: &Path,
+    placement: Option<&str>,
+) -> Result<Model, String> {
+    let Some(placement) = placement else {
+        return load_model(path);
+    };
+    let project = project_directory(directory)?;
+    let parameters = Parameters::load(project)?;
+    load_assembly(path)?.placement_source(project, &parameters, placement)
+}
+
 fn project_directory(directory: &Path) -> Result<&Path, String> {
     directory
         .parent()
@@ -736,6 +778,7 @@ fn set_parameters(
         validated_sessions.push(session);
     }
 
+    crate::assembly::validate_parameterized_assemblies(project, &candidate)?;
     let document = json!({"version":1,"parameters":candidate.definitions()});
     let content = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
     replace_file(&parameters::document_path(project), &format!("{content}\n"))?;

@@ -46,6 +46,7 @@ pub(crate) fn catalog() -> Value {
         {"type":"object","additionalProperties":false,"required":["type","name"],
             "properties":{"type":{"const":"clearance"},"name":step_name,"pose":pose}}
     ]}});
+    tools.push(json!({"name":"analysis_snapshot","description":"Read versioned assembly inputs for an external analysis tool.","inputSchema":{"type":"object","additionalProperties":false}}));
     let checks = json!({"type":"object","maxProperties":crate::checks::MAX_CHECKS,"propertyNames":session_id,"additionalProperties":{
         "type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":check_steps}
     }});
@@ -59,7 +60,8 @@ pub(crate) fn catalog() -> Value {
                 "items":{"type":"array","minItems":1,"maxItems":32,"items":{
                     "type":"object","additionalProperties":false,"required":["id","session"],"properties":{
                         "id":session_id,"session":session_id,"label":{"type":"string","minLength":1,"maxLength":48},
-                        "translation_mm":point,"rotation_deg":point
+                        "translation_mm":point,"rotation_deg":point,
+                        "parameter_overrides":{"type":"object","additionalProperties":{"type":"number"}}
                     }
                 }}
             }}
@@ -80,9 +82,15 @@ pub(crate) fn catalog() -> Value {
         ),
         (
             "check_assembly_clearance",
-            "Check positive-volume overlap between placed assembly items at a supplied or saved pose.",
+            "Check positive-volume overlap at a supplied or saved pose. Optional scopes select two disjoint sets of leaf or group placement paths to compare.",
             json!([]),
-            json!({"pose":pose}),
+            json!({"pose":pose,"scopes":{
+                "type":"object","additionalProperties":false,"required":["left","right"],
+                "properties":{
+                    "left":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
+                    "right":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}
+                }
+            }}),
         ),
         (
             "check_motion",
@@ -262,10 +270,6 @@ pub(crate) fn catalog() -> Value {
             "List base, through-hole and component IDs and XYZ bounds in the saved model datum.",
         ),
         (
-            "list_features",
-            "List a source part's measurable features, dimensions, witness points, and CAD snap geometry.",
-        ),
-        (
             "list_sessions",
             "List saved CAD session IDs in the current project.",
         ),
@@ -288,9 +292,12 @@ pub(crate) fn catalog() -> Value {
 
     let feature_id =
         json!({"type":"string","minLength":1,"description":"Feature ID returned by list_features"});
+    let placement = json!({"type":"string","minLength":1,"description":"Optional leaf placement ID in the current assembly. Results use the evaluated part's local coordinates."});
+    tools.push(json!({"name":"list_features","description":"List measurable features, dimensions, witness points, and CAD snap geometry in a part or assembly placement.",
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":{"placement":placement}}}));
     tools.push(json!({"name":"measure_features","description":"Measure between two compatible features in a source part, such as hole center spacing or rim-to-edge clearance.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["from","to"],
-            "properties":{"from":feature_id,"to":feature_id}}
+            "properties":{"from":feature_id,"to":feature_id,"placement":placement}}
     }));
 
     tools.push(json!({"name":"set_folder","description":"Assign the current saved model to a project browser folder. Use an empty string for Unfiled.",

@@ -15,14 +15,14 @@ pub(crate) struct BoxPlaneBinding {
     pub(crate) names: BTreeSet<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct ParameterGeometry {
     name: String,
     triangles: Vec<usize>,
     dimensions: Vec<ParameterDimension>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ParameterDimension {
     kind: &'static str,
     label: &'static str,

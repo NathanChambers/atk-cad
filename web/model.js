@@ -118,13 +118,13 @@ export class ModelView {
         this.setPresentation(hidden, selected);
     }
 
-    setMotionPreview(transforms) {
+    setMotionPreview(transforms, exact = false) {
         if (!this.motionPreview && !transforms.size) return;
 
         this.motionPreview = transforms.size > 0;
         for (const item of this.items) {
             const root = item.id?.split('/', 1)[0];
-            const transform = transforms.get(root);
+            const transform = transforms.get(exact ? item.id : root);
             if (!transform && item.mesh === item.baseMesh) continue;
 
             const vertices = transform ? item.baseMesh.vertices.map(transform) : item.baseMesh.vertices;

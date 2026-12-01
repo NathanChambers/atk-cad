@@ -2,7 +2,7 @@ use crate::model::{Part, Point, Solid, mm, turn};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(crate) struct Mesh {
     pub(crate) vertices: Vec<[f64; 3]>,
     pub(crate) triangles: Vec<[usize; 3]>,

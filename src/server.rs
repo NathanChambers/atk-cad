@@ -4,6 +4,7 @@ use crate::{cli, drawing, library, preview, storage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -92,6 +93,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
 
     let mut thumbnails = library::ThumbnailCache::default();
+    let mut views = None;
     let mut motions = MotionCache::default();
     for stream in listener.incoming() {
         let stream = stream?;
@@ -102,6 +104,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             address.port(),
             &mut thumbnails,
             &mut motions,
+            &mut views,
         ) {
             Err(error) if !quiet_disconnect(&error) => eprintln!("{error}"),
             _ => {}
@@ -128,6 +131,7 @@ fn serve(
     port: u16,
     thumbnails: &mut library::ThumbnailCache,
     motions: &mut MotionCache,
+    views: &mut Option<(String, u64, String)>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(750)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -308,10 +312,67 @@ fn serve(
             let body = json!({"sessions":sessions,"initial":initial}).to_string();
             response(&mut stream, "200 OK", "application/json", &body)
         }
-        "/api/view" => {
+        "/analysis.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript",
+            include_str!("../web/analysis.js"),
+        ),
+        "/api/analysis-input" => {
             let session = query.strip_prefix("session=").unwrap_or(initial);
+            match crate::external_analysis::snapshot(project, session) {
+                Ok(snapshot) => response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &snapshot.to_string(),
+                ),
+                Err(error) => response(
+                    &mut stream,
+                    "422 Unprocessable Content",
+                    "application/json",
+                    &json!({"error":error}).to_string(),
+                ),
+            }
+        }
+        "/api/view" => {
+            let mut fields = query.split('&');
+            let session = fields
+                .next()
+                .and_then(|field| field.strip_prefix("session="))
+                .unwrap_or(initial);
+            let known = fields.next().and_then(|field| field.strip_prefix("known="));
+            let stamp = view_stamp(project, session);
+            let token = format!("{stamp:016x}");
+            if let Some((saved, revision, body)) = views.as_ref()
+                && saved == session
+                && *revision == stamp
+            {
+                if known == Some(token.as_str()) {
+                    return stream.write_all(
+                        b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                return response_bytes_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    body.as_bytes(),
+                    &format!("X-CAD-View-Revision: {token}\r\n"),
+                );
+            }
             let (status, body) = view(project, session);
-            response(&mut stream, status, "application/json", &body)
+            if status != "200 OK" || view_stamp(project, session) != stamp {
+                return response(&mut stream, status, "application/json", &body);
+            }
+            let cached = views.insert((session.to_owned(), stamp, body));
+            response_bytes_with_headers(
+                &mut stream,
+                status,
+                "application/json",
+                cached.2.as_bytes(),
+                &format!("X-CAD-View-Revision: {token}\r\n"),
+            )
         }
         "/api/motion" => match motion_view(project, query, motions) {
             Ok(reply) => {
@@ -494,6 +555,7 @@ fn decode_query_value(input: &str) -> Result<String, String> {
 
 fn measure_view(project: &Path, query: &str) -> Result<serde_json::Value, String> {
     let mut session = None;
+    let mut placement = None;
     let mut from = None;
     let mut to = None;
     for parameter in query.split('&') {
@@ -502,6 +564,7 @@ fn measure_view(project: &Path, query: &str) -> Result<serde_json::Value, String
             .ok_or("Expected a measurement query parameter")?;
         let slot = match name {
             "session" => &mut session,
+            "placement" => &mut placement,
             "from" => &mut from,
             "to" => &mut to,
             _ => return Err("Unknown measurement query parameter".into()),
@@ -515,11 +578,14 @@ fn measure_view(project: &Path, query: &str) -> Result<serde_json::Value, String
 
     let session = session.ok_or("Choose a source session to measure")?;
     let directory = storage::session_dir(project, session)?;
-    let request = match (from, to) {
+    let mut request = match (from, to) {
         (None, None) => json!({"command":"list_features"}),
         (Some(from), Some(to)) => json!({"command":"measure_features","from":from,"to":to}),
         _ => return Err("Provide both feature IDs to measure a pair".into()),
     };
+    if let Some(placement) = placement {
+        request["placement"] = json!(decode_query_value(placement)?);
+    }
     Ok(cli::execute_request(&directory, request, None))
 }
 
@@ -686,6 +752,15 @@ fn thumbnail_response(
     }
 }
 
+fn view_stamp(project: &Path, session: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    library::read_revision(project, session).hash(&mut hasher);
+    std::fs::read(crate::parameters::document_path(project))
+        .ok()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
 fn view(project: &Path, session: &str) -> (&'static str, String) {
     let dir = match storage::session_dir(project, session) {
         Ok(dir) => dir,
@@ -726,7 +801,10 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         storage::Model::Assembly(assembly) => assembly.preview(project, &parameters),
         };
         view["parameters"] = cli::parameter_values(&parameters);
-        if view.get("joints").is_some() {
+        let mut project_hash = DefaultHasher::new();
+        project.hash(&mut project_hash);
+        view["project_key"] = json!(format!("{:016x}", project_hash.finish()));
+        if view.get("assembly_items").is_some() {
             if library::read_revision(project, session) != revision {
                 return Err("Assembly changed while loading. Reload the workspace and try again.".into());
             }
@@ -755,9 +833,19 @@ fn response(stream: &mut TcpStream, status: &str, mime: &str, body: &str) -> io:
 }
 
 fn response_bytes(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) -> io::Result<()> {
+    response_bytes_with_headers(stream, status, mime, body, "")
+}
+
+fn response_bytes_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    body: &[u8],
+    headers: &str,
+) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'\r\n{headers}Connection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)
@@ -873,6 +961,9 @@ mod tests {
             assert_eq!(status, "200 OK");
             serde_json::from_str::<Value>(&response).unwrap()
         };
+        let snapshot = crate::external_analysis::snapshot(&project, "assembly").unwrap();
+        assert_eq!(request("assembly")["revision"], snapshot["revision"]);
+        assert!(snapshot["revision"].is_string());
         let parameter_geometry = |view: &Value, parameter: &str| {
             view["parameter_geometry"]
                 .as_array()

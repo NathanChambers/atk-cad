@@ -13,6 +13,32 @@ use std::path::Path;
 const MAX_NESTED_DEPTH: usize = 32;
 const MAX_EXPANDED_ITEMS: usize = 512;
 
+pub(crate) fn validate_parameterized_assemblies(
+    project: &Path,
+    parameters: &Parameters,
+) -> Result<(), String> {
+    for session in storage::list_sessions(project) {
+        let path = storage::session_dir(project, &session)?.join("part.json");
+        let Some(assembly) = storage::load_saved_assembly(&path)? else {
+            continue;
+        };
+        for item in assembly
+            .input
+            .items
+            .iter()
+            .filter(|item| !item.parameter_overrides.is_empty())
+        {
+            item.source(project, parameters).map_err(|error| {
+                format!(
+                    "Parameter update would invalidate placement '{}' in '{session}': {error}",
+                    item.id
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AssemblyInput {
@@ -37,6 +63,8 @@ struct Item {
     translation_mm: [f64; 3],
     #[serde(default)]
     rotation_deg: [f64; 3],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    parameter_overrides: BTreeMap<String, f64>,
 }
 
 pub(crate) struct Assembly {
@@ -64,6 +92,40 @@ struct CollisionTraversal<'a> {
     parameters: &'a Parameters,
     references: ReferenceTraversal,
     bodies: Vec<CollisionBody>,
+    selection: Option<ClearanceSelection<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClearanceScopes {
+    left: Vec<String>,
+    right: Vec<String>,
+}
+
+struct ClearanceSelection<'a> {
+    scopes: &'a ClearanceScopes,
+    matched: BTreeSet<String>,
+}
+
+fn path_contains(branch: &str, path: &str) -> bool {
+    branch == path
+        || path
+            .strip_prefix(branch)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+impl ClearanceScopes {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.left.iter().chain(&self.right)
+    }
+
+    fn includes_left(&self, path: &str) -> bool {
+        self.left.iter().any(|branch| path_contains(branch, path))
+    }
+
+    fn includes_right(&self, path: &str) -> bool {
+        self.right.iter().any(|branch| path_contains(branch, path))
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -74,6 +136,8 @@ struct ItemSummary {
     origin_mm: [f64; 3],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parameter_dependencies: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parameter_overrides: BTreeMap<String, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -88,9 +152,24 @@ struct PreviewLeaf {
     parameter_geometry: Vec<ParameterGeometry>,
 }
 
+#[derive(Clone)]
 struct LeafGeometry {
     mesh: Mesh,
     parameter_geometry: Vec<ParameterGeometry>,
+}
+
+type PreviewSourceKey = (String, Vec<(String, u64)>);
+
+struct PreviewSource {
+    name: String,
+    geometry: LeafGeometry,
+    dependencies: Vec<String>,
+}
+
+struct PreviewTraversal {
+    references: ReferenceTraversal,
+    leaves: Vec<PreviewLeaf>,
+    sources: BTreeMap<PreviewSourceKey, PreviewSource>,
 }
 
 #[derive(Serialize)]
@@ -222,6 +301,43 @@ impl Assembly {
             .check_clearance(self, pose)
     }
 
+    pub(crate) fn check_scoped_clearance(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        pose: &BTreeMap<String, f64>,
+        scopes: &ClearanceScopes,
+    ) -> Result<Value, String> {
+        if scopes.left.is_empty() || scopes.right.is_empty() {
+            return Err("Clearance scopes require nonempty left and right placement paths".into());
+        }
+        let pose = self.pose_with(pose)?;
+        let mut traversal = CollisionTraversal {
+            project,
+            parameters,
+            references: ReferenceTraversal::new(),
+            bodies: Vec::new(),
+            selection: Some(ClearanceSelection {
+                scopes,
+                matched: BTreeSet::new(),
+            }),
+        };
+        self.collect_collision_bodies(&BTreeMap::new(), "", Transform::IDENTITY, &mut traversal)?;
+        let selection = traversal.selection.unwrap();
+        if let Some(path) = scopes
+            .paths()
+            .find(|path| !selection.matched.contains(*path))
+        {
+            return Err(format!("Unknown clearance scope placement path '{path}'"));
+        }
+
+        let prepared = PreparedCollision {
+            bodies: traversal.bodies,
+        };
+        let bodies = prepared.placed_bodies(self, &pose)?;
+        motion::check_cross_clearance(&bodies, |path| scopes.includes_left(path))
+    }
+
     pub(crate) fn check_motion(
         &self,
         project: &Path,
@@ -274,6 +390,7 @@ impl Assembly {
             parameters,
             references: ReferenceTraversal::new(),
             bodies: Vec::new(),
+            selection: None,
         };
         self.collect_collision_bodies(&BTreeMap::new(), "", Transform::IDENTITY, &mut traversal)?;
         Ok(PreparedCollision {
@@ -290,9 +407,36 @@ impl Assembly {
     ) -> Result<(), String> {
         for item in &self.input.items {
             let id = item.qualified_id(prefix);
+            if let Some(selection) = &mut traversal.selection {
+                let scopes = selection.scopes;
+                if !scopes
+                    .paths()
+                    .any(|path| path_contains(path, &id) || path_contains(&id, path))
+                {
+                    continue;
+                }
+                if scopes.paths().any(|path| *path == id) {
+                    selection.matched.insert(id.clone());
+                }
+            }
             let transform = parent.compose(self.posed_item_transform(item, pose));
             let key = traversal.references.enter(&item.session)?;
-            match item.source(traversal.project, traversal.parameters)? {
+            let source = item.source(traversal.project, traversal.parameters)?;
+            if let Some(selection) = &traversal.selection
+                && !matches!(source, Model::Assembly(_))
+            {
+                let scopes = selection.scopes;
+                let left = scopes.includes_left(&id);
+                let right = scopes.includes_right(&id);
+                if left && right {
+                    return Err(format!("Clearance scopes overlap at placement '{id}'"));
+                }
+                if !left && !right {
+                    traversal.references.active.remove(&key);
+                    continue;
+                }
+            }
+            match source {
                 Model::Assembly(assembly) => assembly.collect_collision_bodies(
                     &assembly.input.pose,
                     &id,
@@ -362,6 +506,42 @@ impl Assembly {
         json!({"assembly":self.input,"item_count":self.input.items.len()})
     }
 
+    pub(crate) fn placement_source(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        placement: &str,
+    ) -> Result<Model, String> {
+        let mut traversal = ReferenceTraversal::new();
+        let mut path = placement.split('/');
+        self.resolve_placement_source(project, parameters, &mut path, &mut traversal)
+    }
+
+    fn resolve_placement_source(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        path: &mut std::str::Split<'_, char>,
+        traversal: &mut ReferenceTraversal,
+    ) -> Result<Model, String> {
+        let id = path.next().ok_or("Missing placement ID")?;
+        let item = self
+            .input
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| format!("Unknown placement '{id}'"))?;
+        traversal.enter(&item.session)?;
+        let source = item.source(project, parameters)?;
+        match source {
+            Model::Assembly(assembly) => {
+                assembly.resolve_placement_source(project, parameters, path, traversal)
+            }
+            _ if path.next().is_some() => Err(format!("Placement '{id}' has no children")),
+            _ => Ok(source),
+        }
+    }
+
     pub(crate) fn preview(&self, project: &Path, parameters: &Parameters) -> Value {
         let (items, tree) = self.resolve_preview(project, parameters);
         let mut lower = [f64::INFINITY; 3];
@@ -402,17 +582,13 @@ impl Assembly {
         project: &Path,
         parameters: &Parameters,
     ) -> (Vec<PreviewLeaf>, Vec<PreviewNode>) {
-        let mut traversal = ReferenceTraversal::new();
-        let mut leaves = Vec::new();
-        let tree = self.resolve_items(
-            project,
-            parameters,
-            "",
-            Transform::IDENTITY,
-            &mut traversal,
-            &mut leaves,
-        );
-        (leaves, tree)
+        let mut traversal = PreviewTraversal {
+            references: ReferenceTraversal::new(),
+            leaves: Vec::new(),
+            sources: BTreeMap::new(),
+        };
+        let tree = self.resolve_items(project, parameters, "", Transform::IDENTITY, &mut traversal);
+        (traversal.leaves, tree)
     }
 
     fn resolve_items(
@@ -421,15 +597,34 @@ impl Assembly {
         parameters: &Parameters,
         prefix: &str,
         parent: Transform,
-        traversal: &mut ReferenceTraversal,
-        leaves: &mut Vec<PreviewLeaf>,
+        traversal: &mut PreviewTraversal,
     ) -> Vec<PreviewNode> {
         let mut nodes = Vec::with_capacity(self.input.items.len());
         for item in &self.input.items {
             let id = item.qualified_id(prefix);
             let transform = parent.compose(self.posed_item_transform(item, &self.input.pose));
-            let node = match traversal.enter(&item.session) {
+            let node = match traversal.references.enter(&item.session) {
                 Ok(key) => {
+                    let source_key = (
+                        item.session.clone(),
+                        item.parameter_overrides
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.to_bits()))
+                            .collect(),
+                    );
+                    if let Some(source) = traversal.sources.get(&source_key) {
+                        nodes.push(item.leaf(
+                            id,
+                            &source.name,
+                            transform,
+                            Ok(source.geometry.clone()),
+                            &source.dependencies,
+                            &mut traversal.leaves,
+                        ));
+                        traversal.references.active.remove(&key);
+                        continue;
+                    }
+
                     let node = match item.source(project, parameters) {
                         Ok(Model::Assembly(assembly)) => {
                             let summary = item.summary(
@@ -439,9 +634,8 @@ impl Assembly {
                                 None,
                                 &[],
                             );
-                            let children = assembly.resolve_items(
-                                project, parameters, &id, transform, traversal, leaves,
-                            );
+                            let children = assembly
+                                .resolve_items(project, parameters, &id, transform, traversal);
                             PreviewNode {
                                 item: summary,
                                 kind: "assembly",
@@ -453,7 +647,24 @@ impl Assembly {
                                 mesh,
                                 parameter_geometry: Vec::new(),
                             });
-                            item.leaf(id, part.name(), transform, preview, &[], leaves)
+                            if let Ok(geometry) = &preview {
+                                traversal.sources.insert(
+                                    source_key,
+                                    PreviewSource {
+                                        name: part.name().to_owned(),
+                                        geometry: geometry.clone(),
+                                        dependencies: Vec::new(),
+                                    },
+                                );
+                            }
+                            item.leaf(
+                                id,
+                                part.name(),
+                                transform,
+                                preview,
+                                &[],
+                                &mut traversal.leaves,
+                            )
                         }
                         Ok(Model::Solid(solid)) => {
                             let mesh = solid.mesh().preview();
@@ -462,23 +673,43 @@ impl Assembly {
                                 mesh,
                                 parameter_geometry,
                             };
+                            traversal.sources.insert(
+                                source_key,
+                                PreviewSource {
+                                    name: solid.input.name.clone(),
+                                    geometry: preview.clone(),
+                                    dependencies: solid.parameter_dependencies().to_vec(),
+                                },
+                            );
                             item.leaf(
                                 id,
                                 &solid.input.name,
                                 transform,
                                 Ok(preview),
                                 solid.parameter_dependencies(),
-                                leaves,
+                                &mut traversal.leaves,
                             )
                         }
-                        Err(error) => {
-                            item.leaf(id, &item.session, transform, Err(error), &[], leaves)
-                        }
+                        Err(error) => item.leaf(
+                            id,
+                            &item.session,
+                            transform,
+                            Err(error),
+                            &[],
+                            &mut traversal.leaves,
+                        ),
                     };
-                    traversal.active.remove(&key);
+                    traversal.references.active.remove(&key);
                     node
                 }
-                Err(error) => item.leaf(id, &item.session, transform, Err(error), &[], leaves),
+                Err(error) => item.leaf(
+                    id,
+                    &item.session,
+                    transform,
+                    Err(error),
+                    &[],
+                    &mut traversal.leaves,
+                ),
             };
             nodes.push(node);
         }
@@ -547,7 +778,7 @@ impl Item {
 
     fn source(&self, project: &Path, parameters: &Parameters) -> Result<Model, String> {
         let path = storage::session_dir(project, &self.session)?.join("part.json");
-        storage::load_model_with_parameters(&path, parameters)
+        storage::load_instance(&path, parameters, &self.parameter_overrides)
             .map_err(|error| format!("Source '{}': {error}", self.session))
     }
 
@@ -566,6 +797,7 @@ impl Item {
             origin_mm,
             error,
             parameter_dependencies: parameter_dependencies.to_vec(),
+            parameter_overrides: self.parameter_overrides.clone(),
         }
     }
 
@@ -711,6 +943,89 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn tube_placements_use_independent_lengths_in_preview_and_clearance() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let project =
+            std::env::temp_dir().join(format!("atk-cad-instances-{}-{stamp}", std::process::id()));
+        let tube = json!({"version":5,"solid":{"name":"Tube",
+            "base":{"shape":"cylinder","start_mm":[0,0,0],
+                "end_mm":[{"param":"tube_end_mm"},0,0],"diameter_mm":10},
+            "operations":[{"op":"subtract","tool":{"shape":"cylinder",
+                "start_mm":[-1,0,0],"end_mm":[{"expr":["+",{"param":"tube_end_mm"},1]},0,0],
+                "diameter_mm":8}}]}});
+        let block = json!({"version":3,"solid":{"name":"Block","base":{"shape":"box",
+            "min_mm":[25,-0.1,4.2],"max_mm":[26,16,4.4]},"operations":[]}});
+        for (session, document) in [("tube", tube), ("block", block)] {
+            let directory = storage::session_dir(&project, session).unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("part.json"), document.to_string()).unwrap();
+        }
+        let parameters = Parameters::new(json!({"tube_length_mm":20,
+            "tube_end_mm":{"expr":["+",{"param":"tube_length_mm"},1]}}))
+        .unwrap();
+        let input = serde_json::from_value(json!({"name":"Placement sizes","items":[
+            {"id":"short","session":"tube"},
+            {"id":"long","session":"tube","translation_mm":[0,12,0],
+                "parameter_overrides":{"tube_length_mm":30}},
+            {"id":"block","session":"block"}
+        ]}))
+        .unwrap();
+        let assembly = Assembly::new(input).unwrap();
+        let preview = assembly.preview(&project, &parameters);
+        let max_x = |index: usize| {
+            preview["assembly_items"][index]["mesh"]["vertices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|point| point[0].as_f64().unwrap())
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        assert_eq!(max_x(0), 21.0);
+        assert_eq!(max_x(1), 31.0);
+        assert_eq!(
+            preview["assembly_items"][1]["parameter_overrides"]["tube_length_mm"],
+            30.0
+        );
+        let Model::Solid(instance) = assembly
+            .placement_source(&project, &parameters, "long")
+            .unwrap()
+        else {
+            panic!("Expected an instance solid");
+        };
+        assert_eq!(instance.bounds_mm()[1][0], 31.0);
+        assert!(
+            assembly
+                .placement_source(&project, &parameters, "long/missing")
+                .is_err()
+        );
+        assert_eq!(parameters.lookup("tube_end_mm").unwrap(), 21.0);
+        let clearance = assembly
+            .check_assembly_clearance(&project, &parameters, &BTreeMap::new())
+            .unwrap();
+        let collisions = clearance["collisions"].as_array().unwrap();
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(collisions[0]["moving"], "long");
+        assert_eq!(collisions[0]["stationary"], "block");
+        let scopes =
+            serde_json::from_value(json!({"left":["block"],"right":["long","long"]})).unwrap();
+        assert_eq!(
+            assembly
+                .check_scoped_clearance(&project, &parameters, &BTreeMap::new(), &scopes)
+                .unwrap(),
+            clearance
+        );
+        assert!(
+            assembly.input.items[2]
+                .source(&project, &parameters)
+                .is_ok()
+        );
+        fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
     fn preview_and_clearance_include_nested_leaves_and_other_preview_joints() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -769,6 +1084,45 @@ mod tests {
             .check_motion(&project, &parameters, "slide", &current)
             .unwrap();
         assert_eq!(clear["max"], 10.0);
+        let pose = BTreeMap::from([("slide".into(), 5.0)]);
+        let scopes =
+            serde_json::from_value(json!({"left":["moving","moving/sheet"],"right":["blocker"]}))
+                .unwrap();
+        let expected = assembly
+            .check_assembly_clearance(&project, &parameters, &pose)
+            .unwrap();
+        assert_eq!(expected["interference"], true);
+        assert_eq!(
+            assembly
+                .check_scoped_clearance(&project, &parameters, &pose, &scopes)
+                .unwrap(),
+            expected
+        );
+        for (left, right, message) in [
+            (
+                "moving",
+                "moving/sheet",
+                "overlap at placement 'moving/sheet'",
+            ),
+            (
+                "moving/missing",
+                "blocker",
+                "Unknown clearance scope placement path 'moving/missing'",
+            ),
+            (
+                "moving/sheet/missing",
+                "blocker",
+                "Unknown clearance scope placement path 'moving/sheet/missing'",
+            ),
+        ] {
+            let scopes = serde_json::from_value(json!({"left":[left],"right":[right]})).unwrap();
+            assert!(
+                assembly
+                    .check_scoped_clearance(&project, &parameters, &pose, &scopes)
+                    .unwrap_err()
+                    .contains(message)
+            );
+        }
         assert_eq!(assembly.inspect(), saved);
 
         let invalid = BTreeMap::from([("slide".into(), 1.0), ("no-joint".into(), 2.0)]);

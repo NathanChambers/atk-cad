@@ -251,10 +251,29 @@ impl CollisionBody {
 }
 
 pub(crate) fn check_clearance(bodies: &[CollisionBody]) -> Result<Value, String> {
+    check_clearance_pairs(bodies, |_, _| true)
+}
+
+pub(crate) fn check_cross_clearance(
+    bodies: &[CollisionBody],
+    includes_left: impl Fn(&str) -> bool,
+) -> Result<Value, String> {
+    let left: Vec<_> = bodies
+        .iter()
+        .map(|body| includes_left(&body.item))
+        .collect();
+    check_clearance_pairs(bodies, |first, second| left[first] != left[second])
+}
+
+fn check_clearance_pairs(
+    bodies: &[CollisionBody],
+    includes: impl Fn(usize, usize) -> bool,
+) -> Result<Value, String> {
     let mut collisions = Vec::new();
     for (index, first) in bodies.iter().enumerate() {
-        for second in &bodies[index + 1..] {
-            if first.item != second.item
+        for (other_index, second) in bodies.iter().enumerate().skip(index + 1) {
+            if includes(index, other_index)
+                && first.item != second.item
                 && let Some(pair) = first.interference(&first.shape, &first.bounds, second)?
             {
                 collisions.push(pair);

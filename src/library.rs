@@ -6,6 +6,7 @@ use crate::workspace;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
@@ -102,6 +103,7 @@ pub(crate) fn folders(project: &Path) -> Result<Value, String> {
 
 impl ThumbnailCache {
     pub(crate) fn get(&mut self, project: &Path, session: &str) -> Result<Arc<[u8]>, String> {
+        let directory = storage::session_dir(project, session)?;
         let key = session_key(session);
         let revision = read_revision(project, session);
         if let Some(index) = self
@@ -115,7 +117,24 @@ impl ThumbnailCache {
             return Ok(png);
         }
 
-        let directory = storage::session_dir(project, session)?;
+        // Keep one derived image per session. The prefix invalidates it when the
+        // model, a dependency, or the renderer changes.
+        let mut project_key = DefaultHasher::new();
+        project.hash(&mut project_key);
+        let cache = std::env::temp_dir()
+            .join("atk-cad-thumbnails-v1")
+            .join(format!("{:016x}", project_key.finish()));
+        let file = cache.join(format!("{key}.cache"));
+        let stamp = revision.to_le_bytes();
+        if let Ok(bytes) = fs::read(&file)
+            && let Some(bytes) = bytes.strip_prefix(&stamp)
+            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            let png: Arc<[u8]> = Arc::from(bytes);
+            self.remember(key, revision, Arc::clone(&png));
+            return Ok(png);
+        }
+
         let parameters = Parameters::load(project)?;
         let model = storage::load_model_with_parameters(&directory.join("part.json"), &parameters)?;
         let meshes = match model {
@@ -127,15 +146,25 @@ impl ThumbnailCache {
         let png = Arc::from(bytes);
 
         if read_revision(project, session) == revision {
-            self.entries.retain(|(id, _, _)| *id != key);
-            if self.entries.len() == THUMBNAIL_CAPACITY {
-                self.entries.pop_front();
+            self.remember(key.clone(), revision, Arc::clone(&png));
+            if fs::create_dir_all(&cache).is_ok() {
+                let temporary = cache.join(format!("{key}.{}.tmp", std::process::id()));
+                if fs::write(&temporary, [stamp.as_slice(), &png].concat()).is_ok() {
+                    let _ = fs::rename(&temporary, &file);
+                }
+                let _ = fs::remove_file(temporary);
             }
-
-            self.entries.push_back((key, revision, Arc::clone(&png)));
         }
 
         Ok(png)
+    }
+
+    fn remember(&mut self, key: String, revision: u64, png: Arc<[u8]>) {
+        self.entries.retain(|(id, _, _)| *id != key);
+        if self.entries.len() == THUMBNAIL_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, revision, png));
     }
 }
 

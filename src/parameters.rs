@@ -101,6 +101,19 @@ impl Parameters {
         &self.definitions
     }
 
+    pub(crate) fn with_overrides(&self, overrides: &BTreeMap<String, f64>) -> Result<Self, String> {
+        let mut definitions = self.definitions.clone();
+        for (name, value) in overrides {
+            if !definitions.contains_key(name) {
+                return Err(missing_parameter(name));
+            }
+            let number = Number::from_f64(*value)
+                .ok_or_else(|| format!("Parameter override '{name}' must be finite"))?;
+            definitions.insert(name.clone(), Value::Number(number));
+        }
+        Self::new(Value::Object(definitions))
+    }
+
     pub(crate) fn values(&self) -> &BTreeMap<String, f64> {
         &self.values
     }

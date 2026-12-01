@@ -3,6 +3,7 @@ mod checks;
 mod cli;
 mod construction;
 mod drawing;
+mod external_analysis;
 mod fastener;
 mod library;
 mod mcp;

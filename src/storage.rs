@@ -186,6 +186,44 @@ pub(crate) fn load_model_with_parameters(
     load_model_with_snapshot(path, Some(parameters))
 }
 
+pub(crate) fn load_saved_assembly(path: &Path) -> Result<Option<Assembly>, String> {
+    let document = parse_document(&read_document(path)?)?;
+    match document {
+        SavedDocument::Assembly(document) if document.version == ASSEMBLY_VERSION => {
+            Assembly::new(document.assembly).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn load_instance(
+    path: &Path,
+    parameters: &Parameters,
+    overrides: &std::collections::BTreeMap<String, f64>,
+) -> Result<Model, String> {
+    if overrides.is_empty() {
+        return load_model_with_parameters(path, parameters);
+    }
+
+    let document = parse_document(&read_document(path)?)?;
+    let SavedDocument::Solid(document) = document else {
+        return Err("Parameter overrides require a parameterized source solid".into());
+    };
+    if document.version != PARAMETRIC_SOLID_VERSION {
+        return Err("Parameter overrides require a parameterized source solid".into());
+    }
+
+    let scoped = parameters.with_overrides(overrides)?;
+    let (_, dependencies) = parameters.resolve_with_names(&document.solid)?;
+    for name in overrides.keys() {
+        if !dependencies.contains(name) {
+            return Err(format!("Source solid does not use parameter '{name}'"));
+        }
+    }
+
+    parametric_solid_model(&document.solid, path, Some(&scoped))
+}
+
 fn load_model_with_snapshot(path: &Path, parameters: Option<&Parameters>) -> Result<Model, String> {
     let input = read_document(path)?;
     let document = parse_document(&input)?;

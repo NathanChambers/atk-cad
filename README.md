@@ -80,7 +80,7 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `set_pose` | `pose` | Updates the saved positions of the named joints. |
 | `set_check` | `id`, `steps` | Saves or replaces a named assembly check. |
 | `run_checks` | Optional `id` | Runs one named check or all saved checks and reports pass or fail without saving a pose. |
-| `check_assembly_clearance` | Optional `pose` | Checks placed assembly parts for positive-volume intersections at a pose. |
+| `check_assembly_clearance` | Optional `pose`, `scopes` | Checks placed assembly parts for positive-volume intersections at a pose. |
 | `check_motion` | `joint`, optional `pose` | Samples reachable travel from a pose and reports the limiting contacts. |
 | `patch_solid` | Optional `base`, `operations` | Edits base fields and adds, updates or removes operations by ID. |
 | `patch_assembly` | `items` | Adds, updates or removes placements by ID. |
@@ -293,6 +293,12 @@ To author the entire assembly in one save, include any `joints`, `pose`, and nam
 
 Use `rotation_deg: [x, y, z]` to rotate around the source origin in X, then Y, then Z order. Use `translation_mm: [x, y, z]` to place that origin in the assembly. Subassembly placements move and rotate their entire branch. Both transforms default to zero, which keeps parts authored in the same datum aligned. Run `inspect` in the assembly session to see its direct references and placements. Run queries, edits, drawings, and exports in the individual source sessions.
 
+The viewer remembers hidden placements per project and assembly in the current browser and viewer address. To make a reusable display group, hide its parts, expand **Display groups**, and use **Group hidden parts**. The group button shows or hides those placements together. Display groups only affect presentation, including when the same placements also belong to a subassembly.
+
+Use `parameter_overrides` on a placement of an expression-backed solid to supply numeric values for existing project parameters at that placement. For example, two placements of a tube recipe can share its diameter and wall thickness while setting `{"tube_length_mm":220}` and `{"tube_length_mm":310}`. Dependent expressions are evaluated in each placement. Exporting the source session uses its own recipe and project values, so materialize an individual size in a source session if it needs a standalone manufacturing export.
+
+Edit existing sessions by default. Use `patch_solid` or `patch_assembly` for localized changes, and keep operation and placement IDs stable when replacing a recipe. Use viewer display groups to organize inspection. Use a subassembly when several parts need a shared placement, motion, check, or reuse boundary.
+
 ### Move a lid or a slide
 
 Author a joint on a direct assembly item. The axis and origin use assembly coordinates. The item's saved placement is its zero position. Use degrees for a `revolute` joint and millimetres for a `prismatic` joint.
@@ -304,6 +310,35 @@ Author a joint on a direct assembly item. The axis and origin use assembly coord
 Run `check_motion` from the saved pose or pass a `pose` object of current joint positions. Other joints stay at that pose during the check. The returned range stops at the last checked clear position before the first sampled collision in each direction. Travel is sampled at the joint's step size. Thin collisions between samples may require a smaller step.
 
 Open **Interact** in a joint-backed assembly. Click a joint's viewport node to activate it. Drag the active joint's handle along its guide or use the slider. Part selection is paused until you leave Interact. The viewer's pose is temporary. Use `set_pose` to save a pose.
+
+### Check selected assembly placements
+
+For a targeted clearance check, pass placement paths on both sides of `scopes`:
+
+```json
+{"command":"check_assembly_clearance","scopes":{
+  "left":["frame/hoop","frame/bracket"],"right":["suspension","steering","driver"]
+}}
+```
+
+Use the slash-qualified placement IDs returned by `analysis_snapshot`. A group path selects all its descendant leaves. Both lists must be nonempty. Repeated selections on one side count once, and any leaf selected on both sides is an error. Unknown paths are rejected. The check compares only cross-scope pairs and preserves the unscoped report's pair order and orientation. Supply `pose` as usual to override saved joint positions.
+
+### Preview results from an external solver
+
+Run `{"command":"analysis_snapshot"}` against a saved assembly through the CLI or MCP. It returns schema version `1`, the session and revision, units, parameters, joints, current joint positions, and leaf placements with stable IDs. Placement source sessions can be queried separately for modeled hardpoints and other features. Transforms map source-part coordinates to assembly coordinates. The three `axes` vectors are world directions of the source X, Y and Z axes, and `translation_mm` is the world position of the source origin.
+
+Run `list_features` or `measure_features` with a `placement` ID in the assembly session to query evaluated features in that placement's source coordinates, including its parameter overrides. Use the placement transform from the snapshot to map those coordinates into the assembly.
+
+An external program can write results with the same session and revision. Set `schema_version` to `1` and supply `frames` containing a `label`, an object `placements` keyed by leaf placement ID, and optional numeric `metrics`. Placement transforms use the snapshot's convention and are absolute. Each frame starts from the saved assembly pose. Import the JSON using **External analysis** in the viewer and select a frame to inspect it. Results are temporary and tied to the originating model revision. Physical constraints and the choice of metrics are owned by the external solver.
+
+```json
+{"schema_version":1,"session":"car","revision":"<copy from snapshot>","frames":[
+  {"label":"Neutral","placements":{}},
+  {"label":"Bump","placements":{"front-left/upright":{
+    "axes":[[1,0,0],[0,1,0],[0,0,1]],"translation_mm":[720,610,205]
+  }},"metrics":{"wheel_travel_mm":15}}
+]}
+```
 
 ### Save an assembly check
 

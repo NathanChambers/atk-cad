@@ -74,6 +74,14 @@
                 <h2>Assembly</h2>
                 <button id="show-all-parts" type="button" disabled>Show all</button>
             </div>
+            <details id="display-groups">
+                <summary>Display groups</summary>
+                <div id="display-group-list"></div>
+                <form id="display-group-form">
+                    <input id="display-group-name" aria-label="Display group name" placeholder="Group name" maxlength="48" required>
+                    <button id="save-display-group" type="submit" disabled>Group hidden parts</button>
+                </form>
+            </details>
             <ul id="assembly-items"></ul>
             <div class="assembly-actions">
                 <span id="part-origin" aria-live="polite"></span>
@@ -91,6 +99,14 @@
                 <dt>Part ΔZ</dt><dd id="measure-distance-z"></dd>
             </dl>
         </aside>
+        <details id="analysis-preview" hidden>
+            <summary>External analysis</summary>
+            <a id="analysis-input" download="analysis-input.json">Download assembly input</a>
+            <label>Result file <input id="analysis-file" type="file" accept=".json,application/json"></label>
+            <label>Frame <input id="analysis-frame" type="range" min="0" max="0" disabled></label>
+            <button id="analysis-reset" type="button" disabled>Reset preview</button>
+            <output id="analysis-status" role="status"></output>
+        </details>
         <aside id="interact-panel" aria-labelledby="interact-title" hidden>
             <div class="interact-heading"><h2 id="interact-title">Interact</h2><output id="interact-value" for="interact-position"></output></div>
             <p id="interact-joint"></p>
