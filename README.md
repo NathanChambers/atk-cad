@@ -190,6 +190,33 @@ Use `set_solid` with a starting primitive and an ordered list of `add`, `subtrac
 
 With the tray selected, run `{"command":"check_interference","other_session":"board"}` to check for positive-volume overlap with a saved board at the same coordinates. Surface contact is permitted. `inspect` reports the tray bounds and volume. Constructed solids open in the viewer and export as faceted STEP and STL. STEP preserves the shared datum. STL shifts the part vertically onto the print bed. The element-query and engineering-drawing commands operate on profile-based parts.
 
+### Build a shell from section curves
+
+Use `section_shell` when a few section curves describe the surface. Supply the sections in order with the same number of XYZ points in every section. Corresponding points across sections define the longitudinal curves, so align them at the same features. The projected grid must cover a single region without folds or overlaps.
+
+```json
+{
+  "command": "set_solid",
+  "solid": {
+    "name": "Raised cover",
+    "base": {
+      "shape": "section_shell",
+      "sections": [
+        {"id":"front-section","points_mm":[[0,0,0],[10,0,2],[20,0,0]]},
+        {"id":"middle-section","points_mm":[[0,10,0],[10,10,4],[20,10,0]]},
+        {"id":"back-section","points_mm":[[0,20,0],[10,20,2],[20,20,0]]}
+      ],
+      "subdivisions": [4,4],
+      "thickness_mm": 1.2,
+      "trim_ids": {"start":"front-trim","end":"back-trim","left":"left-trim","right":"right-trim"}
+    },
+    "operations": []
+  }
+}
+```
+
+`subdivisions` sets the number of segments per interval along each section and then between sections. Each value is 1–8 and defaults to 2. XY coordinates interpolate linearly, and heights use shape-preserving cubic interpolation through the supplied values. Thickness is measured along Z. Use `patch_solid` to edit the sections, subdivisions, thickness, or trim IDs. Sections and named trim boundaries of the base appear as sampled curves in `list_features` and the viewer. STEP and STL carry the faceted shell.
+
 ### Combine solids and add clearance
 
 Open the target construction and name another constructed solid from the same project. Both constructions use their source XYZ coordinates. The `op` choices are `union`, `subtract`, and `intersect`. To cut a clearance cavity, pass the clearance as `padding_mm` and give the operation an `id` for later editing.

@@ -91,6 +91,117 @@ fn malformed_batch_is_rejected_before_it_can_write() {
 }
 
 #[test]
+fn experimental_surface_shell_recipes_remain_compatible() {
+    let project = TestDirectory::new();
+    let cli_project = project.0.join("cli");
+    let mcp_project = project.0.join("mcp");
+    fs::create_dir(&cli_project).unwrap();
+    fs::create_dir(&mcp_project).unwrap();
+    let part_file = ".cad/session-default/part.json";
+    let mut solid = json!({"name":"Sample panel","base":{
+        "shape":"surface_shell","points_mm":[[0,0,1],[4,0,2],[4,3,2],[0,3,1]],
+        "triangles":[[0,1,2],[0,2,3]],"thickness_mm":1.2,
+        "locators":[{"id":"raised-corner","point":2}]
+    },"operations":[]});
+
+    let direct = json!({"command":"set_solid","solid":solid});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"set_solid","arguments":{"solid":solid}}});
+    let (output, cli) = run(&cli_project, &[], &direct);
+    let (_, mcp) = run(&mcp_project, &["--mcp"], &request);
+    assert!(output.status.success());
+    assert_eq!(cli, mcp["result"]["structuredContent"]);
+
+    let before = fs::read(cli_project.join(part_file)).unwrap();
+    assert_eq!(before, fs::read(mcp_project.join(part_file)).unwrap());
+    let (_, features) = run(&cli_project, &[], &json!({"command":"list_features"}));
+    let locator = features["result"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|feature| feature["id"] == "raised-corner")
+        .unwrap();
+    assert_eq!(
+        locator["snap_points"][0]["point_mm"],
+        json!([4.0, 3.0, 2.0])
+    );
+
+    solid["base"]["triangles"][1][0] = json!(100);
+    let direct = json!({"command":"set_solid","solid":solid});
+    let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"set_solid","arguments":{"solid":solid}}});
+    let (output, cli) = run(&cli_project, &[], &direct);
+    let (_, mcp) = run(&mcp_project, &["--mcp"], &request);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(cli, mcp["result"]["structuredContent"]);
+    assert_eq!(mcp["result"]["isError"], true);
+    for root in [&cli_project, &mcp_project] {
+        assert_eq!(before, fs::read(root.join(part_file)).unwrap());
+    }
+}
+
+#[test]
+fn section_shell_exposes_named_curves_in_cli_and_mcp() {
+    let project = TestDirectory::new();
+    let cli_project = project.0.join("cli");
+    let mcp_project = project.0.join("mcp");
+    fs::create_dir(&cli_project).unwrap();
+    fs::create_dir(&mcp_project).unwrap();
+    let part_file = ".cad/session-default/part.json";
+    let mut solid = json!({"name":"Section panel","base":{
+        "shape":"section_shell","sections":[
+            {"id":"front","points_mm":[[0,0,0],[2,0,2],[4,0,1]]},
+            {"id":"back","points_mm":[[0,4,0],[2,4,4],[4,4,1]]}
+        ],"thickness_mm":1.2,
+        "trim_ids":{"start":"front-edge","end":"back-edge","left":"left-edge","right":"right-edge"}
+    },"operations":[]});
+    let direct = json!({"command":"set_solid","solid":solid});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"set_solid","arguments":{"solid":solid}}});
+    let (output, cli) = run(&cli_project, &[], &direct);
+    let (_, mcp) = run(&mcp_project, &["--mcp"], &request);
+    assert!(output.status.success(), "{cli}");
+    assert_eq!(cli, mcp["result"]["structuredContent"]);
+
+    let before = fs::read(cli_project.join(part_file)).unwrap();
+    assert_eq!(before, fs::read(mcp_project.join(part_file)).unwrap());
+    let (_, reply) = run(&cli_project, &[], &json!({"command":"list_features"}));
+    let features = reply["result"]["features"].as_array().unwrap();
+    let front = features
+        .iter()
+        .find(|feature| feature["id"] == "front")
+        .unwrap();
+    assert_eq!(front["kind"], "surface_section");
+    assert_eq!(front["snap_paths"][0]["approximate"], true);
+    assert_eq!(
+        front["snap_paths"][0]["points_mm"][1],
+        json!([1.0, 0.0, 1.25])
+    );
+    let left = features
+        .iter()
+        .find(|feature| feature["id"] == "left-edge")
+        .unwrap();
+    assert_eq!(left["kind"], "surface_trim");
+    assert_eq!(
+        left["snap_paths"][0]["points_mm"][1],
+        json!([0.0, 2.0, 0.0])
+    );
+
+    solid["datum_edges"] = json!([{"id":"front-edge","from_mm":[0,0,0],"to_mm":[0,1,0]}]);
+    let direct = json!({"command":"set_solid","solid":solid});
+    let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"set_solid","arguments":{"solid":solid}}});
+    let (output, cli) = run(&cli_project, &[], &direct);
+    let (_, mcp) = run(&mcp_project, &["--mcp"], &request);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(cli, mcp["result"]["structuredContent"]);
+    assert_eq!(mcp["result"]["isError"], true);
+    for root in [&cli_project, &mcp_project] {
+        assert_eq!(before, fs::read(root.join(part_file)).unwrap());
+    }
+}
+
+#[test]
 fn project_batch_validates_before_writes_and_gates_exports_in_cli_and_mcp() {
     let project = TestDirectory::new();
     let cli_project = project.0.join("cli");

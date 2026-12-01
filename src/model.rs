@@ -406,7 +406,7 @@ fn on_segment(a: Point, b: Point, point: Point) -> bool {
     (0..2).all(|axis| (a[axis].min(b[axis])..=a[axis].max(b[axis])).contains(&point[axis]))
 }
 
-fn intersects(a: Point, b: Point, c: Point, d: Point) -> bool {
+pub(crate) fn intersects(a: Point, b: Point, c: Point, d: Point) -> bool {
     let turns = [turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b)];
     if turns[0] == 0 && on_segment(a, b, c)
         || turns[1] == 0 && on_segment(a, b, d)

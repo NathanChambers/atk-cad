@@ -17,6 +17,7 @@ mod server;
 mod solid;
 mod step;
 mod storage;
+mod surface;
 mod thumbnail;
 mod workspace;
 

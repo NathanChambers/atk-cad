@@ -1,5 +1,6 @@
 use crate::model::{Part, micrometres, mm, valid_name};
 use crate::preview::Mesh;
+use crate::surface::{SectionPath, SectionShell, SurfaceShell};
 use manifold_rust::{
     linalg::{Mat3x4, Vec2, Vec3, cross, dot, length, normalize},
     manifold::Manifold,
@@ -112,6 +113,16 @@ impl SolidInput {
                 return Err(format!("Duplicate measurement feature id '{}'", edge.id));
             }
             edges.insert(edge.id.as_str(), edge.normal_axis());
+        }
+        let surface_ids: Vec<_> = match &self.base {
+            Primitive::SurfaceShell(surface) => surface.locator_ids().collect(),
+            Primitive::SectionShell(surface) => surface.feature_ids().collect(),
+            _ => Vec::new(),
+        };
+        for id in surface_ids {
+            if !feature_ids.insert(id.to_owned()) {
+                return Err(format!("Duplicate measurement feature id '{id}'"));
+            }
         }
 
         for (index, operation) in self.operations.iter().enumerate() {
@@ -226,6 +237,8 @@ enum Primitive {
         radius_mm: f64,
     },
     Cylinder(CylinderInput),
+    SurfaceShell(SurfaceShell),
+    SectionShell(SectionShell),
     Construction {
         solid: Box<SolidInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +370,21 @@ impl SolidModel {
         [min, max]
     }
 
+    pub(crate) fn surface_locators(&self) -> impl Iterator<Item = (&str, [f64; 3])> {
+        let surface = match &self.input.base {
+            Primitive::SurfaceShell(surface) => Some(surface),
+            _ => None,
+        };
+        surface.into_iter().flat_map(SurfaceShell::locators)
+    }
+
+    pub(crate) fn surface_paths(&self) -> Result<Vec<SectionPath<'_>>, String> {
+        match &self.input.base {
+            Primitive::SectionShell(surface) => surface.paths(),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     pub(crate) fn bore(&self, operation: usize) -> Result<Bore, String> {
         let index = operation.checked_sub(1).ok_or("Operations are 1-based")?;
         let Some(Operation::Subtract {
@@ -484,7 +512,10 @@ impl SolidModel {
                     Some(span) => span,
                     None => return Ok(Vec::new()),
                 },
-                Primitive::Construction { .. } | Primitive::Padded { .. } => return Ok(Vec::new()),
+                Primitive::Construction { .. }
+                | Primitive::Padded { .. }
+                | Primitive::SurfaceShell(_)
+                | Primitive::SectionShell(_) => return Ok(Vec::new()),
             };
             for height in heights {
                 let height = mm(micrometres(height)?);
@@ -698,6 +729,8 @@ impl Primitive {
                 Ok(shape.translate(min))
             }
             Self::Cylinder(cylinder) => Ok(cylinder.geometry()?.evaluate()),
+            Self::SurfaceShell(surface) => surface.evaluate(),
+            Self::SectionShell(surface) => surface.evaluate(),
             Self::Construction {
                 solid,
                 source_session,

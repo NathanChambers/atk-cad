@@ -243,7 +243,7 @@ fn profile_features(part: &Part) -> Vec<Feature> {
 
 fn solid_features(solid: &SolidModel) -> Result<Vec<Feature>, String> {
     let mut boundaries = SolidBoundaries::new(solid)?;
-    let edges: Vec<_> = solid
+    let mut edges: Vec<_> = solid
         .base_edges()?
         .iter()
         .map(|edge| {
@@ -259,6 +259,43 @@ fn solid_features(solid: &SolidModel) -> Result<Vec<Feature>, String> {
                 .map(|edge| datum_feature(edge, DESIGN)),
         )
         .collect();
+    edges.extend(solid.surface_locators().map(|(id, anchor)| Feature {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        geometry: Geometry::Standalone {
+            kind: "surface_locator",
+            anchor,
+            outlines: Vec::new(),
+            pickable: true,
+            source: DESIGN,
+            operation_index: None,
+        },
+        dimensions: Vec::new(),
+        snaps: Snaps::locator(anchor),
+    }));
+    edges.extend(solid.surface_paths()?.into_iter().map(|path| {
+        let label = if path.kind == "surface_trim" {
+            "Trim edge"
+        } else {
+            "Section curve"
+        };
+        let anchor = path.points_mm[path.points_mm.len() / 2];
+        let snaps = Snaps::surface_curve(&path.points_mm, label);
+        Feature {
+            id: path.id.to_owned(),
+            label: path.id.to_owned(),
+            geometry: Geometry::Standalone {
+                kind: path.kind,
+                anchor,
+                outlines: vec![path.points_mm],
+                pickable: true,
+                source: DESIGN,
+                operation_index: None,
+            },
+            dimensions: Vec::new(),
+            snaps,
+        }
+    }));
     let mut bores: Vec<_> = solid
         .bores()
         .map(|bore| BoreMeasurements {

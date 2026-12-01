@@ -134,6 +134,18 @@ pub(crate) fn catalog() -> Value {
     let solid_point = json!({"type":"array","items":scalar,"minItems":3,"maxItems":3});
     let nonnegative = json!({"allOf":[scalar,{"if":{"type":"number"},"then":{"minimum":0}}]});
     let positive = json!({"allOf":[scalar,{"if":{"type":"number"},"then":{"exclusiveMinimum":0}}]});
+    let section_properties = json!({
+        "shape":{"const":"section_shell"},
+        "sections":{"type":"array","minItems":2,"maxItems":crate::surface::MAX_SECTION_KNOTS,
+            "items":{"type":"object","additionalProperties":false,"required":["id","points_mm"],"properties":{
+                "id":session_id,"points_mm":{"type":"array","minItems":2,"maxItems":crate::surface::MAX_SECTION_KNOTS,"items":solid_point}
+            }}},
+        "subdivisions":{"type":"array","minItems":2,"maxItems":2,"default":[2,2],
+            "items":{"type":"integer","minimum":1,"maximum":crate::surface::MAX_SECTION_DIVISIONS}},
+        "thickness_mm":positive,
+        "trim_ids":{"type":"object","additionalProperties":false,"required":["start","end","left","right"],
+            "properties":{"start":session_id,"end":session_id,"left":session_id,"right":session_id}}
+    });
     let primitive = json!({"oneOf":[
         {"type":"object","additionalProperties":false,"required":["shape","min_mm","max_mm"],
           "properties":{"shape":{"const":"box"},"min_mm":solid_point,"max_mm":solid_point,"radius_mm":nonnegative}},
@@ -141,6 +153,8 @@ pub(crate) fn catalog() -> Value {
           "properties":{"shape":{"const":"cylinder"},"center_mm":solid_pair,"z_mm":solid_pair,"diameter_mm":positive}},
         {"type":"object","additionalProperties":false,"required":["shape","start_mm","end_mm","diameter_mm"],
           "properties":{"shape":{"const":"cylinder"},"start_mm":solid_point,"end_mm":solid_point,"diameter_mm":positive}},
+        {"type":"object","additionalProperties":false,"required":["shape","sections","thickness_mm"],
+          "properties":section_properties},
         {"type":"object","additionalProperties":false,"required":["shape","solid"],
           "properties":{"shape":{"const":"construction"},"solid":{"$ref":"#/$defs/solid"},"source_session":session_id}},
         {"type":"object","additionalProperties":false,"required":["shape","source","padding_mm"],
@@ -179,8 +193,10 @@ pub(crate) fn catalog() -> Value {
     let mut solid_patches = patches;
     solid_patches["items"]["oneOf"][0]["properties"]["value"] = json!({"$ref":"#/$defs/operation"});
     let base_patch = json!({"type":"object","description":"Merge fields into the current base. To change its shape, supply a complete replacement primitive.","properties":{
-        "shape":{"enum":["box","cylinder","construction","padded"]},"solid":{"$ref":"#/$defs/solid"},
-        "source":{"$ref":"#/$defs/primitive"},"padding_mm":nonnegative,"source_session":session_id
+        "shape":{"enum":["box","cylinder","section_shell","construction","padded"]},"solid":{"$ref":"#/$defs/solid"},
+        "source":{"$ref":"#/$defs/primitive"},"padding_mm":nonnegative,"source_session":session_id,
+        "thickness_mm":positive,
+        "sections":section_properties["sections"],"subdivisions":section_properties["subdivisions"],"trim_ids":section_properties["trim_ids"]
     }});
     tools.push(json!({"name":"patch_solid","description":"Update base fields or ordered operations by stable ID while preserving unrelated recipe expressions.",
         "inputSchema":{"type":"object","additionalProperties":false,"$defs":solid_definitions,

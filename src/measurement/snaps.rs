@@ -26,6 +26,8 @@ struct SnapPath {
     kind: &'static str,
     label: &'static str,
     points_mm: Vec<Point>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    approximate: bool,
 }
 
 pub(super) struct SolidBoundaries<'a> {
@@ -53,6 +55,23 @@ impl Snaps {
     pub(super) fn edge(points: [Point; 2]) -> Self {
         let mut snaps = Self::default();
         snaps.add_edge(points, true);
+        snaps
+    }
+
+    pub(super) fn locator(point: Point) -> Self {
+        let mut snaps = Self::default();
+        snaps.add_point("locator", "Surface locator", point, None);
+        snaps
+    }
+
+    pub(super) fn surface_curve(points: &[Point], label: &'static str) -> Self {
+        let mut snaps = Self::default();
+        snaps.paths.push(SnapPath {
+            kind: "curve",
+            label,
+            points_mm: points.to_vec(),
+            approximate: true,
+        });
         snaps
     }
 
@@ -116,6 +135,7 @@ impl Snaps {
             kind: "edge",
             label: "Straight edge",
             points_mm: vec![start.map(round), end.map(round)],
+            approximate: false,
         });
     }
 
