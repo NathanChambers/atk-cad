@@ -12,8 +12,10 @@
     <main id="viewer">
         <canvas id="model" tabindex="0" aria-label="3D part. Use arrow keys to orbit, Shift with arrow keys to pan, and plus or minus to zoom." aria-describedby="controls"></canvas>
         <svg id="parameter-dimension-overlay" aria-hidden="true" hidden></svg>
+        <svg id="datum-overlay" aria-hidden="true" hidden></svg>
         <svg id="measure-overlay" aria-hidden="true" hidden></svg>
         <svg id="interact-overlay" aria-hidden="true" hidden></svg>
+        <svg id="kinematics-overlay" aria-hidden="true" hidden></svg>
         <div id="interact-nodes" role="group" aria-label="Assembly joints" hidden></div>
         <span id="measure-hover" aria-hidden="true" hidden></span>
         <header>
@@ -59,8 +61,14 @@
                 <button id="assembly-toggle" type="button" class="icon-control" aria-label="Assembly parts" title="Assembly parts" aria-controls="assembly-panel" aria-expanded="false" hidden>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg>
                 </button>
+                <button id="kinematics-open" type="button" class="icon-control" aria-label="Kinematics" title="Kinematics" aria-controls="kinematics-panel" aria-expanded="false" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 18V6m0 12h16M7 15l4-5 4 2 5-6"/></svg>
+                </button>
                 <button id="parameters-open" type="button" class="icon-control" aria-label="Parameters" aria-controls="parameters-popover" aria-expanded="false" aria-haspopup="dialog" title="Parameters" hidden>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h9m4 0h3M4 18h2m4 0h10M8 4v4m9 2v4M6 16v4"/></svg>
+                </button>
+                <button id="datums-open" type="button" class="icon-control" aria-label="Datums" aria-controls="datums-popover" aria-expanded="false" aria-haspopup="dialog" title="Datums" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18V4m0 14h14M6 18 16 8m-3 0h3v3"/><circle cx="6" cy="18" r="2"/></svg>
                 </button>
                 <button id="drawing-open" type="button" class="icon-control" popovertarget="drawing-popover" aria-label="Engineering drawing" title="Engineering drawing" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5Z"/><path d="M14 3v5h5M8 12h8m-8 4h6"/></svg>
@@ -69,24 +77,111 @@
         </header>
 
         <p id="status" role="status">Loading saved parts…</p>
+        <aside id="kinematics-panel" aria-label="Kinematics" hidden>
+            <div class="kinematics-heading"><h2>Kinematics</h2><button id="kinematics-close" type="button" class="icon-control" aria-label="Close kinematics" title="Close kinematics">×</button></div>
+            <label class="kinematics-picker"><span>Run</span><select id="kinematics-run"></select></label>
+            <p id="kinematics-status" role="status" hidden></p>
+            <div id="kinematics-results" hidden>
+                <div class="kinematics-controls">
+                    <button id="kinematics-play" type="button" class="icon-control" aria-label="Play" title="Play">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><path class="kinematics-play-symbol" d="m9 5 11 7-11 7Z"/><path class="kinematics-pause-symbol" d="M9 5v14m6-14v14"/></svg>
+                    </button>
+                    <select id="kinematics-speed" aria-label="Playback speed">
+                        <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
+                    </select>
+                    <input id="kinematics-sample" type="range" min="0" value="0" aria-label="Sweep sample">
+                    <select id="kinematics-pose" aria-label="Named pose"></select>
+                </div>
+                <p id="kinematics-diagnostic" role="status" hidden></p>
+                <div id="kinematics-metrics" hidden>
+                    <div class="kinematics-metric-heading">
+                        <label class="kinematics-picker"><span>Metric</span><select id="kinematics-metric"></select></label>
+                        <div id="kinematics-value"></div>
+                    </div>
+                    <svg id="kinematics-chart" viewBox="0 0 360 128" role="img" aria-label="Metric by sample"></svg>
+                    <div id="kinematics-range" aria-label="Metric range"></div>
+                </div>
+                <div class="kinematics-footer">
+                    <button id="kinematics-trail" type="button" class="icon-control" aria-label="Show point paths" title="Show point paths" aria-pressed="false">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="17" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="20" cy="12" r="2"/><path d="m7 15 3.5-5m3.5-1 4 2"/></svg>
+                    </button>
+                    <button type="button" popovertarget="kinematics-data">Data table</button>
+                    <button type="button" popovertarget="kinematics-provenance">Run details</button>
+                </div>
+            </div>
+        </aside>
+        <section id="kinematics-data" class="kinematics-popover" popover aria-label="Data table">
+            <div class="kinematics-heading"><h2>Data table</h2><button type="button" popovertarget="kinematics-data" popovertargetaction="hide" aria-label="Close data table">×</button></div>
+            <div class="kinematics-table-scroll">
+                <table id="kinematics-table" aria-label="Run samples">
+                    <thead><tr><th scope="col">Sample</th><th scope="col">Sweep</th><th id="kinematics-table-metric" scope="col">Result</th></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </section>
+        <section id="kinematics-provenance" class="kinematics-popover" popover aria-label="Run details">
+            <div class="kinematics-heading"><h2>Run details</h2><button type="button" popovertarget="kinematics-provenance" popovertargetaction="hide" aria-label="Close run details">×</button></div>
+            <dl></dl>
+        </section>
         <aside id="assembly-panel" aria-label="Assembly parts" hidden>
             <div class="assembly-heading">
                 <h2>Assembly</h2>
-                <button id="show-all-parts" type="button" disabled>Show all</button>
+                <div class="assembly-actions">
+                    <button id="collapse-assembly" type="button" disabled>Collapse all</button>
+                    <button id="show-all-parts" type="button" disabled>Show all</button>
+                </div>
             </div>
-            <details id="display-groups">
-                <summary>Display groups</summary>
-                <div id="display-group-list"></div>
-                <form id="display-group-form">
-                    <input id="display-group-name" aria-label="Display group name" placeholder="Group name" maxlength="48" required>
-                    <button id="save-display-group" type="submit" disabled>Group hidden parts</button>
-                </form>
-            </details>
-            <ul id="assembly-items"></ul>
-            <div class="assembly-actions">
-                <span id="part-origin" aria-live="polite"></span>
-                <button id="frame-part" type="button" title="Center the view on the selected part" disabled>Frame part</button>
-                <a id="open-source-part" target="_blank" rel="noopener" hidden>Open part</a>
+            <input id="assembly-filter" type="search" aria-label="Filter assembly placements" placeholder="Filter by name or placement ID">
+            <p id="assembly-filter-status" role="status" hidden></p>
+            <div id="assembly-tree-scroll">
+                <details id="display-groups">
+                    <summary>Display groups</summary>
+                    <div id="display-group-list"></div>
+                    <form id="display-group-form">
+                        <input id="display-group-name" aria-label="Display group name" placeholder="Group name" maxlength="48" required>
+                        <button id="save-display-group" type="submit" disabled>Group hidden parts</button>
+                    </form>
+                </details>
+                <ul id="assembly-items" aria-label="Placements"></ul>
+            </div>
+            <div id="assembly-selection" hidden>
+                <p id="selection-breadcrumb" aria-label="Selected placement"></p>
+                <div class="assembly-review-controls" role="group" aria-label="Assembly review controls">
+                    <button id="frame-part" type="button" class="icon-control" aria-label="Focus region" title="Focus region" disabled>
+                        <img src="/icons/assembly-focus.svg" width="20" height="20" alt="">
+                    </button>
+                    <button id="isolate-assembly-selection" type="button" class="icon-control" aria-label="Isolate" title="Isolate" aria-pressed="false" disabled>
+                        <img src="/icons/assembly-isolate.svg" width="20" height="20" alt="">
+                    </button>
+                    <button id="ghost-assembly-surroundings" type="button" class="icon-control" aria-label="Ghost surroundings" title="Ghost surroundings" aria-pressed="false" disabled>
+                        <img src="/icons/assembly-ghost.svg" width="20" height="20" alt="">
+                    </button>
+                    <button id="section-assembly" type="button" class="icon-control" aria-label="Section" title="Section" aria-controls="section-controls" aria-pressed="false" disabled>
+                        <img src="/icons/assembly-section.svg" width="20" height="20" alt="">
+                    </button>
+                    <button id="copy-review-context" type="button" class="icon-control" aria-label="Copy review context" title="Copy review context" disabled>
+                        <img src="/icons/assembly-copy-review.svg" width="20" height="20" alt="">
+                    </button>
+                </div>
+                <input id="review-context-link" aria-label="Review link" readonly hidden>
+                <p id="isolation-status" role="status" hidden></p>
+                <p id="review-context-status" role="status"></p>
+                <details id="assembly-placement-details" hidden>
+                    <summary>Placement details</summary>
+                    <p id="part-origin"></p>
+                    <dl id="part-datum-bindings" aria-label="Datum bindings" hidden></dl>
+                    <a id="open-source-part" target="_blank" rel="noopener" hidden>Open part</a>
+                </details>
+            </div>
+            <div id="section-controls" hidden>
+                <label>Section plane <select id="section-plane">
+                    <option value="x">Normal X</option>
+                    <option value="y">Normal Y</option>
+                    <option value="z">Normal Z</option>
+                </select></label>
+                <label>Section offset <input id="section-offset" type="range" min="-100" max="100" step="0.1" value="0">
+                    <output id="section-offset-value" for="section-offset">0 mm</output></label>
+                <label><input id="section-flip" type="checkbox"> Flip section side</label>
             </div>
         </aside>
         <aside id="measure-panel" aria-label="Measurements" hidden>
@@ -99,14 +194,6 @@
                 <dt>Part ΔZ</dt><dd id="measure-distance-z"></dd>
             </dl>
         </aside>
-        <details id="analysis-preview" hidden>
-            <summary>External analysis</summary>
-            <a id="analysis-input" download="analysis-input.json">Download assembly input</a>
-            <label>Result file <input id="analysis-file" type="file" accept=".json,application/json"></label>
-            <label>Frame <input id="analysis-frame" type="range" min="0" max="0" disabled></label>
-            <button id="analysis-reset" type="button" disabled>Reset preview</button>
-            <output id="analysis-status" role="status"></output>
-        </details>
         <aside id="interact-panel" aria-labelledby="interact-title" hidden>
             <div class="interact-heading"><h2 id="interact-title">Interact</h2><output id="interact-value" for="interact-position"></output></div>
             <p id="interact-joint"></p>
@@ -211,6 +298,30 @@
                 <thead><tr><th scope="col">Name</th><th scope="col">Value</th><th scope="col">Definition</th></tr></thead>
                 <tbody id="parameter-rows"></tbody>
             </table>
+        </section>
+        <section id="datums-popover" popover="manual" role="dialog" aria-labelledby="datums-title">
+            <div class="datums-heading">
+                <h2 id="datums-title">Datums</h2>
+                <button type="button" class="icon-control" popovertarget="datums-popover" popovertargetaction="hide" aria-label="Close datums" title="Close datums">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="datum-filters">
+                <input id="datum-search" type="search" placeholder="Filter datums" aria-label="Filter datums" autofocus>
+                <button id="datum-context" type="button" aria-pressed="false" hidden>All project datums</button>
+            </div>
+            <ul id="datum-list" aria-label="Project datums"></ul>
+            <dl id="datum-details" aria-label="Selected datum details" hidden></dl>
+            <div id="datum-actions" hidden>
+                <button id="copy-datum-reference" type="button">Copy reference</button>
+                <button id="copy-datum-review" type="button">Copy review link</button>
+                <input id="datum-copy-field" aria-label="Datum reference or review link" readonly hidden>
+                <p id="datum-copy-status" role="status"></p>
+            </div>
+            <details id="datum-definition" hidden>
+                <summary>Definition</summary>
+                <dl id="datum-definition-details"></dl>
+            </details>
         </section>
     </main>
 </body>

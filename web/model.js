@@ -34,15 +34,16 @@ const fragmentSource = `
     varying vec3 surfaceNormal;
     varying vec3 surfaceColor;
     uniform bool edges;
+    uniform vec4 edgeColor;
 
     void main() {
-        vec3 color = vec3(0.10, 0.21, 0.29);
+        vec3 color = edgeColor.rgb;
         if (!edges) {
             vec3 light = normalize(vec3(0.35, -0.55, 0.85));
             float intensity = 0.54 + 0.46 * max(dot(surfaceNormal, light), 0.0);
             color = surfaceColor * intensity;
         }
-        gl_FragColor = vec4(color, 1.0);
+        gl_FragColor = vec4(color, edges ? edgeColor.a : 1.0);
     }
 `;
 
@@ -68,6 +69,8 @@ export class ModelView {
         this.edgeBuffer = gl.createBuffer();
         this.faceCount = 0;
         this.edgeCount = 0;
+        this.sectionEdgeCount = 0;
+        this.ghostEdgeCount = 0;
         this.drag = null;
         this.zoom = 1;
         this.target = [0, 0, 0];
@@ -77,8 +80,10 @@ export class ModelView {
         this.measurement = null;
         this.interaction = null;
         this.hiddenItems = new Set();
+        this.ghostRoots = [];
+        this.section = null;
         this.parameterFaces = new Map();
-        this.selectedItem = null;
+        this.selectedItems = [];
         this.bounds = { center: [0, 0, 0], extent: 1 };
         this.depthIndex = null;
         [this.yaw, this.pitch] = angles.iso;
@@ -86,7 +91,7 @@ export class ModelView {
         this.position = gl.getAttribLocation(this.shader, 'position');
         this.normal = gl.getAttribLocation(this.shader, 'normal');
         this.bodyColor = gl.getAttribLocation(this.shader, 'bodyColor');
-        const uniformNames = ['right', 'up', 'eye', 'target', 'scale', 'perspective', 'edges'];
+        const uniformNames = ['right', 'up', 'eye', 'target', 'scale', 'perspective', 'edges', 'edgeColor'];
         this.uniform = Object.fromEntries(uniformNames.map(name => [name, gl.getUniformLocation(this.shader, name)]));
 
         gl.useProgram(this.shader);
@@ -104,7 +109,7 @@ export class ModelView {
         this.setMeshes(mesh ? [{ id: null, mesh }] : [], keepCamera);
     }
 
-    setMeshes(items, keepCamera, hidden = new Set(), selected = null) {
+    setMeshes(items, keepCamera, hidden = new Set(), selected = [], ghostRoots = []) {
         const target = this.target.map((value, axis) => this.bounds.center[axis] + value * this.bounds.extent);
         const available = items.filter(item => item.mesh);
         this.bounds = meshBounds(available);
@@ -115,7 +120,7 @@ export class ModelView {
 
         this.motionPreview = false;
         this.target = keepCamera ? this.normalizedPoint(target) : [0, 0, 0];
-        this.setPresentation(hidden, selected);
+        this.setPresentation(hidden, selected, ghostRoots);
     }
 
     setMotionPreview(transforms, exact = false) {
@@ -134,15 +139,55 @@ export class ModelView {
         this.uploadMeshes();
     }
 
-    savedPlacementBounds(id) {
-        const matches = this.items.filter(item => matchesPlacement(item.id, id));
+    savedPlacementBounds(selection) {
+        const placements = Array.isArray(selection) ? selection : [selection];
+        const matches = this.items.filter(item => placements.some(id => matchesPlacement(item.id, id)));
         return matches.length ? meshBounds(matches.map(item => ({ mesh: item.baseMesh }))) : null;
     }
 
-    setPresentation(hidden, selected) {
+    focusRegion(selection) {
+        const region = this.savedPlacementBounds(selection);
+        if (!region) return;
+
+        this.target = this.normalizedPoint(region.center);
+        this.zoom = Math.max(0.2, Math.min(12, this.bounds.extent / region.extent));
+        this.draw();
+    }
+
+    reviewCamera() {
+        const target_mm = this.target.map((value, axis) => this.bounds.center[axis] + value * this.bounds.extent);
+        const { yaw, pitch, perspective } = this;
+        return { target_mm, yaw, pitch, scale_mm: this.bounds.extent / this.zoom, perspective };
+    }
+
+    restoreReviewCamera(camera) {
+        this.target = this.normalizedPoint(camera.target_mm);
+        this.yaw = camera.yaw;
+        this.pitch = camera.pitch;
+        this.zoom = Math.max(0.2, Math.min(12, this.bounds.extent / camera.scale_mm));
+        this.perspective = camera.perspective;
+        this.draw();
+    }
+
+    setPresentation(hidden, selected, ghostRoots = []) {
         this.hiddenItems = new Set(hidden);
-        this.selectedItem = selected;
+        this.selectedItems = selected;
+        this.ghostRoots = ghostRoots;
         this.uploadMeshes();
+    }
+
+    setSection(section) {
+        this.section = section;
+        this.uploadMeshes();
+    }
+
+    isGhosted(id) {
+        return this.ghostRoots.length > 0 && !this.ghostRoots.some(root => matchesPlacement(id, root));
+    }
+
+    isSectionVisible(point) {
+        const section = this.section;
+        return !section || dot(point, section.normal) <= dot(section.origin, section.normal) + 1e-6;
     }
 
     setParameterFaces(faces) {
@@ -159,36 +204,70 @@ export class ModelView {
     uploadMeshes() {
         const faces = [];
         const edges = [];
-        for (const { id, mesh, vertices } of this.items) {
+        const cutEdges = [];
+        const ghostEdges = [];
+        const normal = this.section?.normal;
+        const offset = normal ? dot(this.normalizedPoint(this.section.origin), normal) : 0;
+        for (const item of this.items) {
+            const { id, mesh, vertices } = item;
+            item.sectionTriangles = null;
             if (this.hiddenItems.has(id)) continue;
 
+            const ghosted = this.isGhosted(id);
+            const distances = normal ? vertices.map(vertex => dot(vertex, normal) - offset) : null;
+            const edgeTarget = ghosted ? ghostEdges : edges;
+            for (const [first, second] of mesh.edges) {
+                const a = vertices[first];
+                const b = vertices[second];
+                if (!distances) {
+                    edgeTarget.push(...a, ...b);
+                    continue;
+                }
+                const da = distances[first];
+                const db = distances[second];
+                if (da <= 0 && db <= 0) edgeTarget.push(...a, ...b);
+                else if (da <= 0) edgeTarget.push(...a, ...sectionCrossing(a, b, da, db));
+                else if (db <= 0) edgeTarget.push(...sectionCrossing(a, b, da, db), ...b);
+            }
+            if (ghosted) continue;
+
+            if (distances) item.sectionTriangles = [];
             const primaryCount = mesh.primary_triangles ?? mesh.triangles.length;
             const primaryColor = primaryCount < mesh.triangles.length ? [0.34, 0.72, 0.59] : [0.45, 0.75, 0.88];
             const componentColor = [0.76, 0.79, 0.83];
             const selectedColor = [0.99, 0.73, 0.39];
             const parameterColor = [0.77, 0.55, 1];
-            const isSelected = id !== null && matchesPlacement(id, this.selectedItem);
+            const isSelected = this.selectedItems.some(selected => matchesPlacement(id, selected));
             const parameterFaces = this.parameterFaces.get(id);
             for (const [index, triangle] of mesh.triangles.entries()) {
                 const [a, b, c] = triangle.map(index => vertices[index]);
-                const normal = triangleNormal(a, b, c);
+                const surfaceNormal = triangleNormal(a, b, c);
                 const bodyColor = index < primaryCount ? primaryColor : componentColor;
                 let color = isSelected ? selectedColor : bodyColor;
                 if (parameterFaces?.has(index)) color = color.map((channel, axis) => channel * 0.62 + parameterColor[axis] * 0.38);
-                for (const vertex of [a, b, c]) faces.push(...vertex, ...normal, ...color);
+                const polygon = distances ? sectionPolygon(triangle, vertices, distances, cutEdges) : [a, b, c];
+                for (let corner = 2; corner < polygon.length; corner += 1) {
+                    const face = [polygon[0], polygon[corner - 1], polygon[corner]];
+                    item.sectionTriangles?.push(face);
+                    for (const vertex of face) faces.push(...vertex, ...surfaceNormal, ...color);
+                }
             }
-
-            for (const [a, b] of mesh.edges) edges.push(...vertices[a], ...vertices[b]);
         }
 
         const gl = this.gl;
         gl.bindBuffer(gl.ARRAY_BUFFER, this.faceBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(faces), gl.STATIC_DRAW);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(edges), gl.STATIC_DRAW);
+        const combinedEdges = new Float32Array(edges.length + cutEdges.length + ghostEdges.length);
+        combinedEdges.set(edges);
+        combinedEdges.set(cutEdges, edges.length);
+        combinedEdges.set(ghostEdges, edges.length + cutEdges.length);
+        gl.bufferData(gl.ARRAY_BUFFER, combinedEdges, gl.STATIC_DRAW);
 
         this.faceCount = faces.length / 9;
         this.edgeCount = edges.length / 3;
+        this.sectionEdgeCount = cutEdges.length / 3;
+        this.ghostEdgeCount = ghostEdges.length / 3;
         this.draw();
     }
 
@@ -206,15 +285,47 @@ export class ModelView {
 
     overlayProjection() {
         const { rect, projectLocal, projectLocalSegment, perspective } = this.viewportProjection();
-        const projectDetail = point => projectLocal(this.normalizedPoint(point));
+        const projectDetail = point => {
+            const detail = projectLocal(this.normalizedPoint(point));
+            if (detail && !this.isSectionVisible(point)) detail.sectionHidden = true;
+            return detail;
+        };
         const project = point => {
             const detail = projectDetail(point);
-            return detail && [detail.x, detail.y];
+            return detail && !detail.sectionHidden ? [detail.x, detail.y] : null;
         };
-        const projectSegment = (from, to) => projectLocalSegment(this.normalizedPoint(from), this.normalizedPoint(to));
+        const projectSegment = (from, to) => {
+            const section = this.section;
+            if (!section) return projectLocalSegment(this.normalizedPoint(from), this.normalizedPoint(to));
+
+            const offset = dot(section.origin, section.normal);
+            const first = dot(from, section.normal) - offset;
+            const second = dot(to, section.normal) - offset;
+            if (first > 0 && second > 0) return null;
+
+            let start = 0;
+            let end = 1;
+            if (first > 0) {
+                start = first / (first - second);
+                from = sectionCrossing(from, to, first, second);
+            } else if (second > 0) {
+                end = first / (first - second);
+                to = sectionCrossing(from, to, first, second);
+            }
+            const segment = projectLocalSegment(this.normalizedPoint(from), this.normalizedPoint(to));
+            if (!segment) return null;
+
+            return {
+                ...segment,
+                fromT: start + (end - start) * segment.fromT,
+                toT: start + (end - start) * segment.toT,
+                fromClipped: start > 0 || segment.fromClipped,
+                toClipped: end < 1 || segment.toClipped,
+            };
+        };
         const { extent } = this.bounds;
         const isVisible = (detail, toleranceMm = 0.01) => {
-            if (!detail || !insideViewport(detail.x, detail.y, rect)) return false;
+            if (!detail || detail.sectionHidden || !insideViewport(detail.x, detail.y, rect)) return false;
 
             const nearest = this.surfaceAt(detail.x, detail.y, rect, projectLocal);
             if (!nearest) return true;
@@ -224,7 +335,7 @@ export class ModelView {
             const distance = perspective ? (1 / detail.depth - 1 / nearest.depth) / perspective : nearest.depth - detail.depth;
             return distance <= tolerance;
         };
-        return { rect, project, projectDetail, projectSegment, isVisible };
+        return { rect, extent, project, projectDetail, projectSegment, isVisible };
     }
 
     viewportProjection() {
@@ -307,6 +418,7 @@ export class ModelView {
         canvas.addEventListener('pointermove', event => {
             if (!this.drag) {
                 if (this.interaction?.active && this.interaction.movePointer(event)) return;
+                this.datumInspector?.move(event.clientX, event.clientY);
                 this.measurement?.move(event.clientX, event.clientY);
                 return;
             }
@@ -316,6 +428,7 @@ export class ModelView {
             if (dx === 0 && dy === 0) return;
             if (!this.drag.moved && event.buttons === 1 && !event.shiftKey && Math.hypot(dx, dy) < 3) return;
 
+            if (!this.drag.moved) this.datumInspector?.clearHover();
             this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: true };
             if ((event.buttons & 6) !== 0 || event.shiftKey) {
                 this.pan(dx, dy);
@@ -330,9 +443,13 @@ export class ModelView {
             if (this.interaction?.active) return;
             if (this.drag?.id !== event.pointerId || this.drag.moved || event.button !== 0 || event.shiftKey) return;
             if (this.measurement?.pick(event.clientX, event.clientY, event.ctrlKey || event.metaKey)) return;
-            if (this.items.some(item => item.id !== null)) itemPicked(this.pickItem(event.clientX, event.clientY));
+            if (this.datumInspector?.pick(event.clientX, event.clientY)) return;
+            if (this.items.some(item => item.id !== null)) {
+                itemPicked(this.pickItem(event.clientX, event.clientY), event.ctrlKey || event.metaKey);
+            }
         });
         canvas.addEventListener('pointerleave', () => {
+            this.datumInspector?.clearHover();
             this.measurement?.clearHover();
             canvas.removeAttribute('data-motion-handle');
         });
@@ -441,18 +558,20 @@ export class ModelView {
         const columns = Math.ceil(rect.width / depthCellSize);
         const rows = Math.ceil(rect.height / depthCellSize);
         const cells = new Map();
-        for (const { id, mesh, vertices } of this.items) {
-            if (this.hiddenItems.has(id)) continue;
+        for (const { id, mesh, vertices, sectionTriangles } of this.items) {
+            if (this.hiddenItems.has(id) || this.isGhosted(id)) continue;
 
-            const projected = vertices.map(projectLocal);
-            for (const [first, second, third] of mesh.triangles) {
-                const a = projected[first];
-                const b = projected[second];
-                const c = projected[third];
+            const projected = sectionTriangles ? null : vertices.map(projectLocal);
+            const triangles = sectionTriangles ?? mesh.triangles;
+            for (const triangle of triangles) {
+                let [a, b, c] = sectionTriangles ? triangle.map(projectLocal) : triangle.map(index => projected[index]);
                 if (!a || !b || !c) continue;
 
                 const area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                if (area >= 0) continue;
+                if (area >= 0) {
+                    if (!sectionTriangles || area === 0) continue;
+                    [b, c] = [c, b];
+                }
 
                 const left = Math.max(0, Math.floor(Math.min(a.x, b.x, c.x) / depthCellSize));
                 const right = Math.min(columns - 1, Math.floor(Math.max(a.x, b.x, c.x) / depthCellSize));
@@ -486,7 +605,7 @@ export class ModelView {
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         this.measurement?.cameraChanged();
         this.viewChanged?.();
-        if (this.faceCount === 0) return;
+        if (!this.faceCount && !this.edgeCount && !this.sectionEdgeCount && !this.ghostEdgeCount) return;
 
         const extent = this.viewExtent(Math.min(width, height));
         const { right, up, eye } = this.cameraAxes();
@@ -507,7 +626,9 @@ export class ModelView {
         gl.vertexAttribPointer(this.normal, 3, gl.FLOAT, false, 36, 12);
         gl.vertexAttribPointer(this.bodyColor, 3, gl.FLOAT, false, 36, 24);
         gl.uniform1i(uniform.edges, 0);
+        if (this.section) gl.disable(gl.CULL_FACE);
         gl.drawArrays(gl.TRIANGLES, 0, this.faceCount);
+        if (this.section) gl.enable(gl.CULL_FACE);
         gl.disable(gl.POLYGON_OFFSET_FILL);
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeBuffer);
@@ -515,12 +636,47 @@ export class ModelView {
         gl.disableVertexAttribArray(this.normal);
         gl.disableVertexAttribArray(this.bodyColor);
         gl.uniform1i(uniform.edges, 1);
+        gl.uniform4f(uniform.edgeColor, 0.10, 0.21, 0.29, 1);
         gl.drawArrays(gl.LINES, 0, this.edgeCount);
+        gl.uniform4f(uniform.edgeColor, 0.96, 0.74, 0.37, 1);
+        gl.drawArrays(gl.LINES, this.edgeCount, this.sectionEdgeCount);
+        if (this.ghostEdgeCount) {
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+            gl.uniform4f(uniform.edgeColor, 0.55, 0.68, 0.78, 0.25);
+            gl.drawArrays(gl.LINES, this.edgeCount + this.sectionEdgeCount, this.ghostEdgeCount);
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
+        }
     }
 }
 
 function matchesPlacement(id, selection) {
     return id !== null && selection !== null && (id === selection || id.startsWith(selection + '/'));
+}
+
+function sectionCrossing(a, b, da, db) {
+    const fraction = da / (da - db);
+    return a.map((value, axis) => value + (b[axis] - value) * fraction);
+}
+
+function sectionPolygon(triangle, vertices, distances, edges) {
+    const polygon = [];
+    const crossings = [];
+    let first = triangle[triangle.length - 1];
+    for (const second of triangle) {
+        const inside = distances[second] <= 0;
+        if (inside !== (distances[first] <= 0)) {
+            const crossing = sectionCrossing(vertices[first], vertices[second], distances[first], distances[second]);
+            polygon.push(crossing);
+            crossings.push(crossing);
+        }
+        if (inside) polygon.push(vertices[second]);
+        first = second;
+    }
+    if (crossings.length === 2) edges.push(...crossings[0], ...crossings[1]);
+    return polygon;
 }
 
 function meshBounds(items) {
@@ -539,7 +695,7 @@ function meshBounds(items) {
 
     const center = minimum.map((value, axis) => (value + maximum[axis]) / 2);
     const extent = Math.max(...maximum.map((value, axis) => value - minimum[axis]));
-    return { center, extent: extent || 1 };
+    return { center, extent: extent || 1, min: minimum, max: maximum };
 }
 
 function insideViewport(x, y, rect) {

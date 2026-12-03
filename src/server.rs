@@ -240,6 +240,12 @@ fn serve(
         "/icons/camera-right.svg" => Some(include_str!("../web/icons/camera-right.svg")),
         "/icons/eye-open.svg" => Some(include_str!("../web/icons/eye-open.svg")),
         "/icons/eye-closed.svg" => Some(include_str!("../web/icons/eye-closed.svg")),
+        "/icons/assembly-focus.svg" => Some(include_str!("../web/icons/assembly-focus.svg")),
+        "/icons/assembly-isolate.svg" => Some(include_str!("../web/icons/assembly-isolate.svg")),
+        "/icons/assembly-restore.svg" => Some(include_str!("../web/icons/assembly-restore.svg")),
+        "/icons/assembly-ghost.svg" => Some(include_str!("../web/icons/assembly-ghost.svg")),
+        "/icons/assembly-section.svg" => Some(include_str!("../web/icons/assembly-section.svg")),
+        "/icons/assembly-copy-review.svg" => Some(include_str!("../web/icons/assembly-copy-review.svg")),
         _ => None,
     };
     if let Some(svg) = icon {
@@ -265,6 +271,18 @@ fn serve(
             "200 OK",
             "text/javascript",
             include_str!("../web/viewer.js"),
+        ),
+        "/datums.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript",
+            include_str!("../web/datums.js"),
+        ),
+        "/kinematics.js" => response(
+            &mut stream,
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            include_str!("../web/kinematics.js"),
         ),
         "/model.js" => response(
             &mut stream,
@@ -312,29 +330,6 @@ fn serve(
             let body = json!({"sessions":sessions,"initial":initial}).to_string();
             response(&mut stream, "200 OK", "application/json", &body)
         }
-        "/analysis.js" => response(
-            &mut stream,
-            "200 OK",
-            "text/javascript",
-            include_str!("../web/analysis.js"),
-        ),
-        "/api/analysis-input" => {
-            let session = query.strip_prefix("session=").unwrap_or(initial);
-            match crate::external_analysis::snapshot(project, session) {
-                Ok(snapshot) => response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    &snapshot.to_string(),
-                ),
-                Err(error) => response(
-                    &mut stream,
-                    "422 Unprocessable Content",
-                    "application/json",
-                    &json!({"error":error}).to_string(),
-                ),
-            }
-        }
         "/api/view" => {
             let mut fields = query.split('&');
             let session = fields
@@ -374,6 +369,13 @@ fn serve(
                 &format!("X-CAD-View-Revision: {token}\r\n"),
             )
         }
+        "/api/kinematics" => {
+            let (status, body) = match kinematics_view(project, query) {
+                Ok(result) => ("200 OK", json!({"ok":true,"result":result})),
+                Err(error) => ("400 Bad Request", json!({"ok":false,"error":error})),
+            };
+            response(&mut stream, status, "application/json", &body.to_string())
+        }
         "/api/motion" => match motion_view(project, query, motions) {
             Ok(reply) => {
                 let status = if reply["ok"] == true {
@@ -412,6 +414,21 @@ fn serve(
             "text/plain",
             "Unknown viewer route",
         ),
+    }
+}
+
+fn kinematics_view(project: &Path, query: &str) -> Result<Value, String> {
+    let mut fields = BTreeMap::new();
+    for parameter in query.split('&') {
+        let (name, value) = parameter.split_once('=').ok_or("Expected a kinematics query parameter")?;
+        if !matches!(name, "session" | "id") || fields.insert(name, decode_query_value(value)?).is_some() {
+            return Err("Expected one session and an optional run ID".into());
+        }
+    }
+    let session = fields.remove("session").ok_or("Choose an assembly session")?;
+    match fields.remove("id") {
+        Some(id) => crate::kinematics::inspect(project, &session, &id),
+        None => crate::kinematics::list(project, &session),
     }
 }
 
@@ -801,6 +818,11 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         storage::Model::Assembly(assembly) => assembly.preview(project, &parameters),
         };
         view["parameters"] = cli::parameter_values(&parameters);
+        if !parameters.datums().is_empty() {
+            view["datums"] = json!(parameters.datums());
+            view["datum_definitions"] = json!(parameters.datum_definitions());
+            view["datum_recipe_users"] = json!(datum_recipe_users(project, session, &view)?);
+        }
         let mut project_hash = DefaultHasher::new();
         project.hash(&mut project_hash);
         view["project_key"] = json!(format!("{:016x}", project_hash.finish()));
@@ -821,6 +843,47 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
             json!({"error":error}).to_string(),
         ),
     }
+}
+
+fn datum_recipe_users(
+    project: &Path,
+    session: &str,
+    view: &Value,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut sources = BTreeMap::new();
+    let mut users = BTreeMap::<String, Vec<String>>::new();
+    let leaves = view["assembly_items"].as_array();
+    let placements = leaves.into_iter().flatten().filter_map(|item| {
+        Some((item["id"].as_str()?, item["session"].as_str()?))
+    });
+    let standalone = leaves.is_none().then_some(("", session));
+    for (id, source) in placements.chain(standalone) {
+        if !sources.contains_key(source) {
+            let path = storage::session_dir(project, source)?.join("part.json");
+            let mut references = BTreeSet::new();
+            if let Ok(Some(recipe)) = storage::load_parametric_recipe(&path) {
+                let mut pending = vec![&recipe];
+                while let Some(value) = pending.pop() {
+                    if let Some(fields) = value.as_object() {
+                        if let Some(name) = fields.get("datum_ref").and_then(Value::as_str) {
+                            references.insert(name.to_owned());
+                        }
+                        pending.extend(fields.values());
+                    } else if let Some(values) = value.as_array() {
+                        pending.extend(values);
+                    }
+                }
+            }
+            sources.insert(source, references);
+        }
+        for name in &sources[source] {
+            users.entry(name.clone()).or_default().push(id.to_owned());
+        }
+    }
+
+    Ok(users)
 }
 
 fn response(stream: &mut TcpStream, status: &str, mime: &str, body: &str) -> io::Result<()> {

@@ -1,4 +1,5 @@
-use crate::model::{micrometres, valid_name};
+use crate::datum::ResolvedDatum;
+use crate::model::{micrometres, round_mm_to_model_grid, valid_name};
 pub(crate) use crate::motion::JointInput;
 use crate::motion::{self, CollisionBody};
 use crate::parameters::Parameters;
@@ -26,9 +27,16 @@ pub(crate) fn validate_parameterized_assemblies(
             .input
             .items
             .iter()
-            .filter(|item| !item.parameter_overrides.is_empty())
+            .filter(|item| item.has_bindings())
         {
-            item.source(project, parameters).map_err(|error| {
+            let validate = || {
+                item.transform(parameters)?;
+                if !item.parameter_overrides.is_empty() || !item.datum_parameters.is_empty() {
+                    item.source(project, parameters)?;
+                }
+                Ok::<(), String>(())
+            };
+            validate().map_err(|error| {
                 format!(
                     "Parameter update would invalidate placement '{}' in '{session}': {error}",
                     item.id
@@ -65,6 +73,10 @@ struct Item {
     rotation_deg: [f64; 3],
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     parameter_overrides: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum_axis: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    datum_parameters: BTreeMap<String, String>,
 }
 
 pub(crate) struct Assembly {
@@ -85,6 +97,33 @@ pub(crate) struct Transform {
 struct ReferenceTraversal {
     active: BTreeSet<String>,
     remaining: usize,
+}
+
+type BomSourceKey = (String, Vec<(String, u64)>);
+
+struct BomTraversal<'a> {
+    project: &'a Path,
+    parameters: &'a Parameters,
+    selections: &'a [String],
+    matched: BTreeSet<String>,
+    references: ReferenceTraversal,
+    rows: BTreeMap<BomSourceKey, BomRow>,
+}
+
+#[derive(Serialize)]
+struct BomRow {
+    session: String,
+    name: String,
+    parameter_overrides: BTreeMap<String, f64>,
+    details: Value,
+    quantity: usize,
+    instances: Vec<BomInstance>,
+}
+
+#[derive(Serialize)]
+struct BomInstance {
+    placement: String,
+    label: String,
 }
 
 struct CollisionTraversal<'a> {
@@ -139,6 +178,10 @@ struct ItemSummary {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     parameter_overrides: BTreeMap<String, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    datum_axis: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    datum_parameters: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -170,6 +213,7 @@ struct PreviewTraversal {
     references: ReferenceTraversal,
     leaves: Vec<PreviewLeaf>,
     sources: BTreeMap<PreviewSourceKey, PreviewSource>,
+    datum_contexts: BTreeMap<String, Transform>,
 }
 
 #[derive(Serialize)]
@@ -182,6 +226,92 @@ struct PreviewNode {
 }
 
 impl AssemblyInput {
+    pub(crate) fn bill_of_materials(
+        &self,
+        project: &Path,
+        placements: &[String],
+    ) -> Result<Value, String> {
+        let parameters = Parameters::load(project)?;
+        let mut traversal = BomTraversal {
+            project,
+            parameters: &parameters,
+            selections: placements,
+            matched: BTreeSet::new(),
+            references: ReferenceTraversal::new(),
+            rows: BTreeMap::new(),
+        };
+        self.collect_bom("", &mut traversal)?;
+        if let Some(path) = placements
+            .iter()
+            .find(|path| !traversal.matched.contains(*path))
+        {
+            return Err(format!("Unknown bill of materials placement '{path}'"));
+        }
+
+        let rows = traversal.rows.into_values().collect::<Vec<_>>();
+        Ok(json!({"assembly":self.name,"placements":placements,"rows":rows}))
+    }
+
+    fn collect_bom(&self, prefix: &str, traversal: &mut BomTraversal<'_>) -> Result<(), String> {
+        for item in &self.items {
+            let path = item.qualified_id(prefix);
+            let included = traversal.selections.is_empty()
+                || traversal
+                    .selections
+                    .iter()
+                    .any(|selected| path_contains(selected, &path));
+            let contains_selection = traversal
+                .selections
+                .iter()
+                .any(|selected| path_contains(&path, selected));
+            if !included && !contains_selection {
+                continue;
+            }
+            if traversal.selections.contains(&path) {
+                traversal.matched.insert(path.clone());
+            }
+
+            let key = traversal.references.enter(&item.session)?;
+            let directory = storage::session_dir(traversal.project, &item.session)?;
+            let document = storage::load_asset_document_from(&directory)
+                .map_err(|error| format!("Placement '{path}': {error}"))?;
+            if let Some(assembly) = document.assembly {
+                assembly.collect_bom(&path, traversal)?;
+            } else if included {
+                let overrides = item.resolved_overrides(traversal.parameters)?;
+                let variant = overrides
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.to_bits()))
+                    .collect();
+                let key = (item.session.clone(), variant);
+                let row = match traversal.rows.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(row) => row.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        let details = crate::part_spec::load_document(&directory)?
+                            .map(|spec| spec.bom_details())
+                            .unwrap_or_else(|| json!({"procurement":"unspecified"}));
+                        slot.insert(BomRow {
+                            session: item.session.clone(),
+                            name: document.name.clone(),
+                            parameter_overrides: overrides,
+                            details,
+                            quantity: 0,
+                            instances: Vec::new(),
+                        })
+                    }
+                };
+                let label = item.label.as_deref().unwrap_or(&document.name);
+                row.instances.push(BomInstance {
+                    placement: path,
+                    label: label.to_owned(),
+                });
+                row.quantity = row.instances.len();
+            }
+            traversal.references.active.remove(&key);
+        }
+        Ok(())
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -198,6 +328,88 @@ impl AssemblyInput {
 }
 
 impl Assembly {
+    pub(crate) fn mounting_target(
+        &self,
+        id: &str,
+        parameters: &Parameters,
+    ) -> Result<(&str, Transform), String> {
+        let item = self
+            .input
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| format!("No direct target assembly item '{id}'"))?;
+        Ok((
+            &item.session,
+            self.posed_item_transform(item, &self.input.pose, parameters)?,
+        ))
+    }
+
+    pub(crate) fn append_mount(
+        self,
+        id: String,
+        session: String,
+        label: Option<String>,
+        rotation_deg: [f64; 3],
+        translation_mm: [f64; 3],
+    ) -> Result<Self, String> {
+        let mut input = self.input;
+        input.items.push(Item {
+            id,
+            session,
+            label,
+            translation_mm,
+            rotation_deg,
+            parameter_overrides: BTreeMap::new(),
+            datum_axis: None,
+            datum_parameters: BTreeMap::new(),
+        });
+        Self::new(input)
+    }
+
+    pub(crate) fn tube_cut_list(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+    ) -> Result<Vec<Value>, String> {
+        let mut pieces = Vec::new();
+        let mut references = ReferenceTraversal::new();
+        self.collect_tube_pieces(project, parameters, "", &mut references, &mut pieces)?;
+        Ok(pieces)
+    }
+
+    fn collect_tube_pieces(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        prefix: &str,
+        references: &mut ReferenceTraversal,
+        pieces: &mut Vec<Value>,
+    ) -> Result<(), String> {
+        for item in &self.input.items {
+            let path = item.qualified_id(prefix);
+            let key = references.enter(&item.session)?;
+            match item
+                .source(project, parameters)
+                .map_err(|error| format!("Placement '{path}': {error}"))?
+            {
+                Model::Assembly(assembly) => {
+                    assembly.collect_tube_pieces(project, parameters, &path, references, pieces)?
+                }
+                Model::Solid(solid) => {
+                    if let Some(mut entry) = solid.tube_cut_entry()? {
+                        entry["placement"] = json!(path);
+                        entry["session"] = json!(item.session);
+                        pieces.push(entry);
+                    }
+                }
+                Model::Part(_) => {}
+            }
+            references.active.remove(&key);
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(mut input: AssemblyInput) -> Result<Self, String> {
         input.name = valid_name(&input.name)?;
         if !(1..=32).contains(&input.items.len()) {
@@ -227,6 +439,23 @@ impl Assembly {
             }
             if !item.rotation_deg.iter().all(|angle| angle.is_finite()) {
                 return Err("Assembly rotation angles must be finite".into());
+            }
+            let datum_ids = item.datum_axis.iter().chain(item.datum_parameters.values());
+            for id in datum_ids {
+                if !storage::valid_session_id(id) {
+                    return Err(format!(
+                        "Placement '{}': invalid datum axis ID '{id}'",
+                        item.id
+                    ));
+                }
+            }
+            for name in item.datum_parameters.keys() {
+                if item.parameter_overrides.contains_key(name) {
+                    return Err(format!(
+                        "Placement '{}': parameter '{name}' has both a numeric override and a datum binding",
+                        item.id
+                    ));
+                }
             }
         }
 
@@ -312,6 +541,60 @@ impl Assembly {
             return Err("Clearance scopes require nonempty left and right placement paths".into());
         }
         let pose = self.pose_with(pose)?;
+        let prepared =
+            self.prepare_scoped_bodies(project, parameters, scopes, "clearance scope")?;
+        let bodies = prepared.placed_bodies(self, &pose)?;
+        motion::check_cross_clearance(&bodies, |path| scopes.includes_left(path))
+    }
+
+    pub(crate) fn section_bodies(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        placements: Vec<String>,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Vec<CollisionBody>, String> {
+        if placements.is_empty() {
+            return Err("Assembly section requires at least one placement path".into());
+        }
+
+        let pose = self.pose_with(pose)?;
+        let scopes = ClearanceScopes {
+            left: placements,
+            right: Vec::new(),
+        };
+        let prepared = self.prepare_scoped_bodies(project, parameters, &scopes, "section")?;
+        prepared.placed_bodies(self, &pose)
+    }
+
+    pub(crate) fn service_access_bodies(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        pose: &BTreeMap<String, f64>,
+        moving: Vec<String>,
+        obstacles: Vec<String>,
+    ) -> Result<Vec<CollisionBody>, String> {
+        if moving.is_empty() || obstacles.is_empty() {
+            return Err("Service access requires moving and obstacle placement paths".into());
+        }
+
+        let scopes = ClearanceScopes {
+            left: moving,
+            right: obstacles,
+        };
+        let prepared =
+            self.prepare_scoped_bodies(project, parameters, &scopes, "service access")?;
+        prepared.placed_bodies(self, pose)
+    }
+
+    fn prepare_scoped_bodies(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        scopes: &ClearanceScopes,
+        selection_name: &str,
+    ) -> Result<PreparedCollision, String> {
         let mut traversal = CollisionTraversal {
             project,
             parameters,
@@ -328,14 +611,12 @@ impl Assembly {
             .paths()
             .find(|path| !selection.matched.contains(*path))
         {
-            return Err(format!("Unknown clearance scope placement path '{path}'"));
+            return Err(format!("Unknown {selection_name} placement path '{path}'"));
         }
 
-        let prepared = PreparedCollision {
+        Ok(PreparedCollision {
             bodies: traversal.bodies,
-        };
-        let bodies = prepared.placed_bodies(self, &pose)?;
-        motion::check_cross_clearance(&bodies, |path| scopes.includes_left(path))
+        })
     }
 
     pub(crate) fn check_motion(
@@ -419,7 +700,8 @@ impl Assembly {
                     selection.matched.insert(id.clone());
                 }
             }
-            let transform = parent.compose(self.posed_item_transform(item, pose));
+            let transform =
+                parent.compose(self.posed_item_transform(item, pose, traversal.parameters)?);
             let key = traversal.references.enter(&item.session)?;
             let source = item.source(traversal.project, traversal.parameters)?;
             if let Some(selection) = &traversal.selection
@@ -460,13 +742,18 @@ impl Assembly {
         Ok(())
     }
 
-    fn posed_item_transform(&self, item: &Item, pose: &BTreeMap<String, f64>) -> Transform {
-        let baseline = item.transform();
+    fn posed_item_transform(
+        &self,
+        item: &Item,
+        pose: &BTreeMap<String, f64>,
+        parameters: &Parameters,
+    ) -> Result<Transform, String> {
+        let baseline = item.transform(parameters)?;
         let Some(joint) = self.input.joints.iter().find(|joint| joint.item == item.id) else {
-            return baseline;
+            return Ok(baseline);
         };
         let position = pose.get(&joint.id).copied().unwrap_or_default();
-        joint.transform(position).compose(baseline)
+        Ok(joint.transform(position).compose(baseline))
     }
 
     pub(crate) fn validate_references(
@@ -492,6 +779,7 @@ impl Assembly {
         traversal: &mut ReferenceTraversal,
     ) -> Result<(), String> {
         for item in &self.input.items {
+            item.transform(parameters)?;
             let key = traversal.enter(&item.session)?;
             if let Model::Assembly(assembly) = item.source(project, parameters)? {
                 assembly.validate_items(project, parameters, traversal)?;
@@ -514,16 +802,45 @@ impl Assembly {
     ) -> Result<Model, String> {
         let mut traversal = ReferenceTraversal::new();
         let mut path = placement.split('/');
-        self.resolve_placement_source(project, parameters, &mut path, &mut traversal)
+        self.resolve_placement(
+            project,
+            parameters,
+            &mut path,
+            &mut traversal,
+            None,
+            Transform::IDENTITY,
+        )
+        .map(|(source, _)| source)
     }
 
-    fn resolve_placement_source(
+    pub(crate) fn posed_placement(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        placement: &str,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<(Model, Transform), String> {
+        let mut traversal = ReferenceTraversal::new();
+        let mut path = placement.split('/');
+        self.resolve_placement(
+            project,
+            parameters,
+            &mut path,
+            &mut traversal,
+            Some(pose),
+            Transform::IDENTITY,
+        )
+    }
+
+    fn resolve_placement(
         &self,
         project: &Path,
         parameters: &Parameters,
         path: &mut std::str::Split<'_, char>,
         traversal: &mut ReferenceTraversal,
-    ) -> Result<Model, String> {
+        pose: Option<&BTreeMap<String, f64>>,
+        parent: Transform,
+    ) -> Result<(Model, Transform), String> {
         let id = path.next().ok_or("Missing placement ID")?;
         let item = self
             .input
@@ -533,17 +850,30 @@ impl Assembly {
             .ok_or_else(|| format!("Unknown placement '{id}'"))?;
         traversal.enter(&item.session)?;
         let source = item.source(project, parameters)?;
+        let transform = match pose {
+            Some(pose) => parent.compose(self.posed_item_transform(item, pose, parameters)?),
+            None => parent,
+        };
         match source {
             Model::Assembly(assembly) => {
-                assembly.resolve_placement_source(project, parameters, path, traversal)
+                let nested_pose = pose.map(|_| &assembly.input.pose);
+                assembly.resolve_placement(
+                    project,
+                    parameters,
+                    path,
+                    traversal,
+                    nested_pose,
+                    transform,
+                )
             }
             _ if path.next().is_some() => Err(format!("Placement '{id}' has no children")),
-            _ => Ok(source),
+            _ => Ok((source, transform)),
         }
     }
 
     pub(crate) fn preview(&self, project: &Path, parameters: &Parameters) -> Value {
-        let (items, tree) = self.resolve_preview(project, parameters);
+        let (preview, tree) = self.resolve_preview(project, parameters);
+        let items = preview.leaves;
         let mut lower = [f64::INFINITY; 3];
         let mut upper = [f64::NEG_INFINITY; 3];
         for mesh in items.iter().filter_map(|item| item.mesh.as_ref()) {
@@ -564,6 +894,9 @@ impl Assembly {
         if tree.iter().any(|node| node.children.is_some()) {
             result["assembly_tree"] = json!(tree);
         }
+        if !preview.datum_contexts.is_empty() {
+            result["datum_contexts"] = json!(preview.datum_contexts);
+        }
         if !self.input.joints.is_empty() {
             result["joints"] = json!(self.input.joints);
             result["pose"] = json!(self.pose_values());
@@ -573,22 +906,59 @@ impl Assembly {
     }
 
     pub(crate) fn preview_meshes(&self, project: &Path, parameters: &Parameters) -> Vec<Mesh> {
-        let (items, _) = self.resolve_preview(project, parameters);
-        items.into_iter().filter_map(|item| item.mesh).collect()
+        let (preview, _) = self.resolve_preview(project, parameters);
+        preview.leaves.into_iter().filter_map(|item| item.mesh).collect()
+    }
+
+    pub(crate) fn render_meshes(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        placements: &[String],
+    ) -> Result<Vec<(Mesh, bool)>, String> {
+        let (preview, _) = self.resolve_preview(project, parameters);
+        let items = preview.leaves;
+        for path in placements {
+            if !items.iter().any(|item| path_contains(path, &item.item.id)) {
+                return Err(format!(
+                    "Render placement '{path}' has no matching components"
+                ));
+            }
+        }
+
+        let mut meshes = Vec::new();
+        for item in items {
+            let visible = placements.is_empty()
+                || placements
+                    .iter()
+                    .any(|path| path_contains(path, &item.item.id));
+            if let Some(mesh) = item.mesh {
+                meshes.push((mesh, visible));
+            } else if visible {
+                let reason = item.item.error.as_deref().unwrap_or("No geometry");
+                return Err(format!(
+                    "Cannot render placement '{}': {reason}",
+                    item.item.id
+                ));
+            }
+        }
+
+        Ok(meshes)
     }
 
     fn resolve_preview(
         &self,
         project: &Path,
         parameters: &Parameters,
-    ) -> (Vec<PreviewLeaf>, Vec<PreviewNode>) {
+    ) -> (PreviewTraversal, Vec<PreviewNode>) {
         let mut traversal = PreviewTraversal {
             references: ReferenceTraversal::new(),
             leaves: Vec::new(),
             sources: BTreeMap::new(),
+            datum_contexts: BTreeMap::new(),
         };
         let tree = self.resolve_items(project, parameters, "", Transform::IDENTITY, &mut traversal);
-        (traversal.leaves, tree)
+        (traversal, tree)
     }
 
     fn resolve_items(
@@ -602,12 +972,34 @@ impl Assembly {
         let mut nodes = Vec::with_capacity(self.input.items.len());
         for item in &self.input.items {
             let id = item.qualified_id(prefix);
-            let transform = parent.compose(self.posed_item_transform(item, &self.input.pose));
+            if item.datum_axis.is_some() {
+                traversal.datum_contexts.insert(id.clone(), parent);
+            }
+            let placement = (|| {
+                let transform = self.posed_item_transform(item, &self.input.pose, parameters)?;
+                let overrides = item.resolved_overrides(parameters)?;
+                Ok::<_, String>((parent.compose(transform), overrides))
+            })();
+            let (transform, overrides) = match placement {
+                Ok(placement) => placement,
+                Err(error) => {
+                    nodes.push(item.leaf(
+                        id,
+                        &item.session,
+                        parent,
+                        &item.parameter_overrides,
+                        Err(error),
+                        &[],
+                        &mut traversal.leaves,
+                    ));
+                    continue;
+                }
+            };
             let node = match traversal.references.enter(&item.session) {
                 Ok(key) => {
                     let source_key = (
                         item.session.clone(),
-                        item.parameter_overrides
+                        overrides
                             .iter()
                             .map(|(name, value)| (name.clone(), value.to_bits()))
                             .collect(),
@@ -617,6 +1009,7 @@ impl Assembly {
                             id,
                             &source.name,
                             transform,
+                            &overrides,
                             Ok(source.geometry.clone()),
                             &source.dependencies,
                             &mut traversal.leaves,
@@ -625,7 +1018,7 @@ impl Assembly {
                         continue;
                     }
 
-                    let node = match item.source(project, parameters) {
+                    let node = match item.source_with_overrides(project, parameters, &overrides) {
                         Ok(Model::Assembly(assembly)) => {
                             let summary = item.summary(
                                 id.clone(),
@@ -661,6 +1054,7 @@ impl Assembly {
                                 id,
                                 part.name(),
                                 transform,
+                                &overrides,
                                 preview,
                                 &[],
                                 &mut traversal.leaves,
@@ -685,6 +1079,7 @@ impl Assembly {
                                 id,
                                 &solid.input.name,
                                 transform,
+                                &overrides,
                                 Ok(preview),
                                 solid.parameter_dependencies(),
                                 &mut traversal.leaves,
@@ -694,6 +1089,7 @@ impl Assembly {
                             id,
                             &item.session,
                             transform,
+                            &overrides,
                             Err(error),
                             &[],
                             &mut traversal.leaves,
@@ -706,6 +1102,7 @@ impl Assembly {
                     id,
                     &item.session,
                     transform,
+                    &overrides,
                     Err(error),
                     &[],
                     &mut traversal.leaves,
@@ -777,9 +1174,64 @@ impl Item {
     }
 
     fn source(&self, project: &Path, parameters: &Parameters) -> Result<Model, String> {
+        let overrides = self.resolved_overrides(parameters)?;
+        self.source_with_overrides(project, parameters, &overrides)
+    }
+
+    fn source_with_overrides(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        overrides: &BTreeMap<String, f64>,
+    ) -> Result<Model, String> {
         let path = storage::session_dir(project, &self.session)?.join("part.json");
-        storage::load_instance(&path, parameters, &self.parameter_overrides)
+        storage::load_instance(&path, parameters, overrides)
             .map_err(|error| format!("Source '{}': {error}", self.session))
+    }
+
+    fn has_bindings(&self) -> bool {
+        self.datum_axis.is_some()
+            || !self.datum_parameters.is_empty()
+            || !self.parameter_overrides.is_empty()
+    }
+
+    fn resolved_axis(&self, parameters: &Parameters, id: &str) -> Result<(Transform, f64), String> {
+        match parameters.datums().get(id) {
+            Some(ResolvedDatum::Axis {
+                origin_mm,
+                basis,
+                length_mm,
+            }) => {
+                let frame = Transform {
+                    axes: *basis,
+                    translation: *origin_mm,
+                };
+                Ok((frame, *length_mm))
+            }
+            Some(ResolvedDatum::Point { .. }) => Err(format!(
+                "Placement '{}': datum '{id}' must be an axis",
+                self.id
+            )),
+            None => Err(format!(
+                "Placement '{}': unknown datum axis '{id}'",
+                self.id
+            )),
+        }
+    }
+
+    fn resolved_overrides(&self, parameters: &Parameters) -> Result<BTreeMap<String, f64>, String> {
+        let mut overrides = self.parameter_overrides.clone();
+        for (name, id) in &self.datum_parameters {
+            let (_, length_mm) = self.resolved_axis(parameters, id)?;
+            let value = round_mm_to_model_grid(length_mm).map_err(|error| {
+                format!(
+                    "Placement '{}': datum '{id}' for parameter '{name}': {error}",
+                    self.id
+                )
+            })?;
+            overrides.insert(name.clone(), value);
+        }
+        Ok(overrides)
     }
 
     fn summary(
@@ -798,6 +1250,8 @@ impl Item {
             error,
             parameter_dependencies: parameter_dependencies.to_vec(),
             parameter_overrides: self.parameter_overrides.clone(),
+            datum_axis: self.datum_axis.clone(),
+            datum_parameters: self.datum_parameters.clone(),
         }
     }
 
@@ -806,6 +1260,7 @@ impl Item {
         id: String,
         name: &str,
         transform: Transform,
+        overrides: &BTreeMap<String, f64>,
         preview: Result<LeafGeometry, String>,
         parameter_dependencies: &[String],
         leaves: &mut Vec<PreviewLeaf>,
@@ -823,13 +1278,14 @@ impl Item {
             Err(error) => (None, Vec::new(), Some(error)),
         };
 
-        let item = self.summary(
+        let mut item = self.summary(
             id,
             name,
             transform.translation,
             error,
             parameter_dependencies,
         );
+        item.parameter_overrides = overrides.clone();
         leaves.push(PreviewLeaf {
             item: item.clone(),
             mesh,
@@ -843,8 +1299,19 @@ impl Item {
         }
     }
 
-    fn transform(&self) -> Transform {
-        let [(sx, cx), (sy, cy), (sz, cz)] = self.rotation_deg.map(|angle| {
+    fn transform(&self, parameters: &Parameters) -> Result<Transform, String> {
+        let offset = Transform::from_euler(self.rotation_deg, self.translation_mm);
+        let Some(id) = &self.datum_axis else {
+            return Ok(offset);
+        };
+        let (frame, _) = self.resolved_axis(parameters, id)?;
+        Ok(frame.compose(offset))
+    }
+}
+
+impl Transform {
+    pub(crate) fn from_euler(rotation_deg: [f64; 3], translation: [f64; 3]) -> Self {
+        let [(sx, cx), (sy, cy), (sz, cz)] = rotation_deg.map(|angle| {
             let (sin, cos) = angle.rem_euclid(360.0).to_radians().sin_cos();
             ((sin * 1e15).round() / 1e15, (cos * 1e15).round() / 1e15)
         });
@@ -854,14 +1321,8 @@ impl Item {
             [cz * x - sz * y, sz * x + cz * y, z]
         });
 
-        Transform {
-            axes,
-            translation: self.translation_mm,
-        }
+        Self { axes, translation }
     }
-}
-
-impl Transform {
     pub(crate) const IDENTITY: Self = Self {
         axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         translation: [0.0; 3],

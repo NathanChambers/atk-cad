@@ -68,13 +68,23 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `list_features` | | Lists measurable features and their available dimensions in the source part. |
 | `measure_features` | `from`, `to` | Measures a pair of feature IDs returned by `list_features`. |
 | `export_step` | Optional `output_path` | Writes the source part as STEP AP214. The default filename is `part.step`. |
-| `export_drawing` | Optional `output_path` | Writes an SVG with third-angle views and dimensions for the base extrusion. The default filename is `drawing.svg`. |
+| `export_drawing` | Optional `output_path`, `section_feature`, `include_part_spec` | Writes a profile-part or tube drawing, or a section through a named coaxial subtraction. The default filename is `drawing.svg`. |
 | `set_solid` | `solid.name`, `solid.base`, `solid.operations` | Saves an editable construction with one closed shell. |
 | `boolean_solid` | `op`, `other_session`, optional `id`, optional `padding_mm` | Appends a union, subtraction, or intersection with an embedded snapshot of another constructed solid. |
 | `refresh_boolean_operand` | `id`, optional `other_session` | Replaces the operand snapshot of a named Boolean operation with its current source recipe. |
+| `inspect_boolean_operands` | Optional `project_wide` | Reports changes to direct source recipes used by embedded Boolean operations. |
+| `tube_cut_list` | — | Lists round-tube blanks from a solid or nested assembly, including developed lengths for bent tubes. |
+| `check_weld_fit` | `fit.pairs`, `fit.search_mm`, optional `fit.pose` | Reports the minimum modeled surface gap and intersection volume for named solid placement pairs. |
+| `trim_to_datum` | `id`, `host_session`, `datum`, `offset_mm`, `keep_normal_side` | Create or refresh a cut through a named host plane in a shared frame. |
+| `mirror_solid` | `source_session`, `name`, `plane_origin_mm`, `normal`, `thread_hand` | Reflect a constructed solid recipe into the active session with an explicit thread callout convention. |
+| `cope_tube` | `id`, `host_session`, `radial_allowance_mm` | Cuts a straight tube against the outside envelope of a linked cylindrical host. |
+| `set_tube_stock` | `stock` | Adds or updates shared tube stock definitions and validates affected parts before saving. |
+| `list_tube_stock` | — | Lists the project's shared tube stock definitions. |
 | `pad_solid` | `padding_mm` | Applies a uniform outward offset to the current constructed solid and preserves its recipe inside the new base. |
 | `list_parameters` | | Lists project parameter definitions and their resolved values. |
 | `set_parameters` | `parameters` | Adds or updates shared project parameters and validates the dependent solids before saving. |
+| `set_nodes` | `nodes_mm` | Adds or moves named project nodes and validates changed solids before saving. |
+| `list_nodes` | — | Lists project node IDs and coordinates. |
 | `set_assembly` | `assembly.name`, `assembly.items`, optional `joints`, `pose`, `checks` inside `assembly` | Saves the full assembly in one request. |
 | `set_joint` | `joint` | Adds or updates a hinge or slide for a direct assembly item. |
 | `set_pose` | `pose` | Updates the saved positions of the named joints. |
@@ -90,6 +100,7 @@ Use `--port PORT` to choose a fixed port. The default is an available localhost 
 | `inspect_fastener` | `size` | Returns nominal clearance hole diameters and socket head dimensions where available, with source references. |
 | `check_fastener_join` | `join` | Checks a socket head screw against clearance and receiver bores in saved constructed parts. |
 | `export_stl` | Optional `flip` and `output_path` | Writes a constructed solid in millimetres with its bottom at Z = 0. The default filename is `part.stl`. Set `flip` to `true` to rotate the part around X. |
+| `export_render` | Optional `placements`, `assembly_frame`, and `output_path` | Writes a transparent 1040 × 780 isometric PNG. The default filename is `render.png`. |
 | `help` | Optional `topic` | Lists command schemas or returns the schema for one command. |
 | `batch` | `commands` | Runs a list of native commands in order in the current session. |
 | `project_batch` | `commands` of `{session, request}` | Runs native commands across sessions of the same project and stops at a failed command or saved check. |
@@ -101,6 +112,41 @@ Each entry in `through_holes` has `center_mm: [x, y]` and `diameter_mm`. Through
 Each entry in `components` has a `name`, `min_mm: [x, y, z]`, and `max_mm: [x, y, z]`. These axis-aligned boxes share the base datum and appear as separate bodies in the 3D viewer and STEP export. Use them for component envelopes. The `inspect` command reports the combined XYZ size and solid count.
 
 Extremely thin or nearly coincident features can fall below the tolerances of the receiving CAD application.
+
+## Record a part specification
+
+To import one closed supplier STEP solid, set `ATK_CAD_PVPYTHON` to the absolute path to ParaView 5.13's `pvpython` executable with its OCCT reader. The provider is needed only at import time. ParaView tessellates the faces and converts the STEP file's declared length units to millimetres. Open or inspect the saved part without the original STEP file or the provider.
+
+```json
+{"command":"import_step","source_path":"supplier/bearing.step","name":"Bearing",
+ "units":"step_context","rotation_deg":[0,0,90],"translation_mm":[0,0,0]}
+```
+
+The path is project-relative or absolute. Rotation uses X, then Y, then Z, as for an assembly placement. Translation is optional and is applied last. The command stores the tessellated geometry, SHA-256 of the imported bytes, source filename and transform in the part recipe. Open, disconnected, or multiple solid outputs are rejected. Geometry is tessellated at 0.05 mm linear deflection. Use an envelope with a specification for source material without usable solid geometry.
+
+Use `set_part_spec` in an existing part or solid session to record manufacturing and supplier information. The command replaces the specification for that session. Use `part_report` to reopen it. Existing models return a null specification until one is saved.
+
+```json
+{"command":"set_part_spec","spec":{
+  "representation":"envelope",
+  "supplier":{"manufacturer":"Example","part_number":"BRG-17","revision":"B","source":"Supplier drawing BRG-17"},
+  "mounting_datums":{"bore":{"kind":"axis","origin_mm":[0,0,0],"direction":[0,0,1]}},
+  "critical_dimensions":{"seat":{"nominal_mm":17,"limits_mm":[17,17.02],"fit":"Slip fit","inspection":"Bore gauge"}}
+}}
+```
+
+Use `representation: "envelope"` to identify simplified supplier geometry. The default is `modeled`. Optional `material` and `process` fields support custom parts. Mounting datums may be a point with an origin, an axis with an origin and direction, or a plane with an origin and normal. All origins use the source part datum. Dimension limits are absolute lower and upper values in millimetres. These entries record inspection intent independently of the geometry.
+
+Use `place_by_datum` in an assembly session to add a direct part item where two named mounting datum origins coincide. Author both datums in their part specifications, using the part coordinates after applying any STEP import transform. Supply the new item's absolute X/Y/Z rotation to resolve orientation and roll.
+
+```json
+{"command":"place_by_datum","placement":{
+  "id":"bearing","session":"supplier-bearing","source_datum":"bore",
+  "target_item":"upright","target_datum":"bearing-seat-axis","rotation_deg":[-90,0,0]
+}}
+```
+
+Datum kinds must match. Points use origin only, axes check their directions, and planes check their normals. Directions default to same and accept `"alignment":"opposed"` for matching opposite-facing datums. The target must be a direct part item. The command matches the target at its saved pose, rounds translation to the assembly's 0.001 mm precision, reports the remaining origin error, and saves an ordinary rigid placement. Edit or recreate the placement after changing its reference pose or datums.
 
 ## Query a part for enclosure design
 
@@ -171,7 +217,123 @@ In `set_solid`, use `{"param":"lid_seat_z_mm"}` in a numeric field such as the t
 
 Open **Parameters** in the viewer header to read values and formulas. Select a parameter to find the parts that use it directly or through a formula. For supported box dimensions, the viewer highlights the geometry the annotation refers to. A direct face coordinate is shown relative to the part datum, and a thickness spans the two faces. Use CLI or MCP to change values. `inspect` returns evaluated dimensions and the authored `recipe` for an expression-backed solid. Existing numeric solids and assembly placements use their saved numbers.
 
+### Share nodes across tubes and panels
+
+Use `set_nodes` to define points in a shared construction datum. Each node ID contains 1 to 64 letters, digits, or hyphens. A solid recipe can use `{"node":"front-right"}` wherever it takes an XYZ point. Use the same node in more than one source session to move those features together.
+
+```json
+{"command":"set_nodes","nodes_mm":{
+  "front-left":[0,0,0],"front-right":[80,0,0],
+  "rear-right":[80,40,0],"rear-left":[0,40,0]
+}}
+```
+
+Save these bases in separate `set_solid` sessions with `"operations":[]`. `round_tube` makes a hollow circular tube. `planar_panel` takes 3 to 24 ordered points with implied closure and centres the thickness on the loop plane.
+
+```json
+{"shape":"round_tube","start_mm":{"node":"front-left"},"end_mm":{"node":"front-right"},
+ "diameter_mm":25.4,"wall_mm":1.6}
+```
+
+```json
+{"shape":"planar_panel","loop_mm":[{"node":"front-left"},{"node":"front-right"},
+ {"node":"rear-right"},{"node":"rear-left"}],"thickness_mm":2}
+```
+
+Place both sources in the shared datum. To move a point, send a partial `set_nodes` map such as `{"front-right":[100,0,0]}`. The update saves once after validating candidate geometry. An invalid panel loop or collapsed tube leaves the previous coordinates saved. Reload the assembly viewer to see the new geometry under the same placement IDs. Run any interference checks separately. The scalar parameter names starting with `node__` store the coordinates internally. Use `set_nodes` and `list_nodes` to work with them as points.
+
 ### Construct a solid
+
+Use `planar_trim` to machine a face through a point. The tool keeps the material on the side the normal points toward. Use an `oriented_box` subtraction for a pocket in a local frame, with optional in-plane `radius_mm` for rounded corners. Its origin is the minimum local corner, its X and Y axes must be perpendicular, and its depth runs along their cross product. Both features accept shared datum points and numeric expressions.
+
+Use `corner_chamfer` for a right-angle corner. Supply a point on the edge, two perpendicular inward face normals, and one setback along each normal. The resulting plane trims the whole solid, so use it where that plane should cut every intersection. For a bounded cut, use a separate subtraction tool.
+
+`trim_to_datum` reads a plane from a host part specification. It stores the plane and source IDs on a trim operation. Use a shared model frame for both sessions. The signed offset follows the host plane's normal, and `keep_normal_side` selects which side of the resulting plane survives. Rerun the command with the same operation ID after changing the host plane to refresh the cut in its original sequence.
+
+```json
+{"command":"trim_to_datum","id":"seat-face","host_session":"bearing-cup",
+ "datum":"seat","offset_mm":0.2,"keep_normal_side":false}
+```
+
+`mirror_solid` saves a reflected source recipe into a separate session. Shared parameter expressions continue to resolve in the project. Repeat the command to capture edits to the source recipe. Set `thread_hand` to `"preserve"` to retain the original rod thread callouts or `"reverse"` to swap left and right designations in `inspect`. Geometry uses cylindrical thread envelopes. Specify mounting datums separately for the mirrored session.
+
+```json
+{"command":"mirror_solid","source_session":"drive-link","name":"Mirrored drive link",
+ "plane_origin_mm":[0,0,0],"normal":[1,0,0],"thread_hand":"reverse"}
+```
+
+`edge_chamfer` and `edge_fillet` cut a bounded span of a straight convex right-angle edge. Give the two end points on the edge and the two perpendicular inward face normals. The chamfer uses independent setbacks. The fillet uses a 24-segment quarter-circle cutter. Each affects only material inside the extruded cross-section between those end points and leaves planar runout ends.
+
+```json
+{"op":"edge_chamfer","id":"fork-entry","edge":{"start_mm":[0,0,2],"end_mm":[0,0,8],
+ "inward_normals":[[1,0,0],[0,1,0]]},"setbacks_mm":[1,2]}
+```
+
+Use a short cylindrical subtraction for a circular spotface. Start its cut outside the mating surface and set the other endpoint at the required depth. Use the same axis in a coaxial profile when the spotface should share one operation with a pin bore.
+
+```json
+{"op":"planar_trim","id":"fork-face","origin_mm":{"node":"fork-face"},"normal":[0,1,0]}
+{"op":"corner_chamfer","id":"entry-chamfer","origin_mm":[0,0,0],
+  "inward_normals":[[1,0,0],[0,1,0]],"setbacks_mm":[2,3]}
+{"op":"subtract","id":"wrench-pocket","tool":{"shape":"oriented_box",
+  "origin_mm":{"node":"wrench-pocket"},"size_mm":[18,14,6],
+  "x_axis":[1,0,0],"y_axis":[0,0,1],"radius_mm":2}}
+```
+
+Use a `stepped_rod` base for a straight rod or link with shoulders. Each of its named steps has a diameter and a signed axial span in millimetres. Enter the steps in axial order with adjacent endpoints. An optional finish records a grip or a thread callout.
+
+```json
+{"shape":"stepped_rod","origin_mm":[0,0,0],"axis":[1,0,0],"steps":[
+  {"id":"left-end","span_mm":[-12,0],"diameter_mm":8,"finish":{"kind":"thread","designation":"M8 x 1.25","hand":"left","engagement_length_mm":9}},
+  {"id":"tool-grip","span_mm":[0,24],"diameter_mm":12,"finish":{"kind":"grip","across_flats_mm":10,"clock_deg":0}},
+  {"id":"right-end","span_mm":[24,48],"diameter_mm":8,"finish":{"kind":"thread","designation":"M8 x 1.25","hand":"right","engagement_length_mm":16}}
+]}
+```
+
+Use this object as `solid.base` in `set_solid` or replace its `steps` array with `patch_solid`. `inspect` reports the authored recipe and evaluated geometry. A grip's optional `across_flats_mm` cuts two opposing flats over that step. It must be greater than zero and smaller than the step diameter. The flats are clocked around the rod axis with the same transverse reference as a tube end cut. `clock_deg` defaults to zero when a width is supplied. A grip without a width remains a round callout. Threads are specification callouts on cylindrical geometry, and engagement must fit within its step.
+
+Use a `coaxial_profile` tool in a subtraction to create a stepped bore, counterbore or coaxial groove. Each named section has a diameter and a signed `span_mm` measured from `origin_mm` along the normalized `axis`. Adjacent or overlapping sections are allowed. Where they overlap, the larger diameter controls.
+
+```json
+{"op":"subtract","id":"bearing-bore","tool":{"shape":"coaxial_profile",
+  "origin_mm":[0,0,0],"axis":[0,1,0],"sections":[
+    {"id":"through","span_mm":[-1,31],"diameter_mm":20},
+    {"id":"bearing-seat","span_mm":[22,31],"diameter_mm":32}
+  ]}}
+```
+
+Section dimensions accept shared parameter expressions and the origin accepts a shared node. `inspect` shows the evaluated dimensions and the authored recipe. Section spans describe the cutting tool, which may extend past the part faces.
+
+`{"command":"export_drawing","section_feature":"bearing-bore","output_path":"bearing-section.svg"}` exports a hatched section of the finished solid along the bore axis. The sheet lists each cutter diameter and span separately from the finished outline.
+
+Set `include_part_spec` to `true` to add the saved material, process, supplier identification and dimensional inspection notes. These values come from the authored part specification. If the notes cannot fit the A4 sheet, export the section without notes and use `part_report` for the full specification.
+
+Use shared stock when multiple pieces use the same material, condition and dimensions.
+
+```json
+{"command":"set_tube_stock","stock":{
+  "TUBE-19":{"material_grade":"example grade","condition":"example condition","diameter_mm":19.05,"wall_mm":1.473}
+}}
+```
+
+Then use `"stock_ref":"TUBE-19"` on each `round_tube` base in place of `diameter_mm`, `wall_mm` and inline `stock`. Stock updates flow through existing recipes, cut lists and drawings. An update that invalidates dependent geometry leaves the previous stock saved.
+
+For a straight `round_tube` base, optionally provide `"stock":{"reference":"STOCK-ID","material_grade":"grade","condition":"condition"}`. Use `tube_cut_list` on a tube session or a weldment assembly of individually saved tubes. The report gives the nominal blank length along the centreline, the finished mesh's axial extent, and the authored end-cut settings. Tubes with Boolean operations list those operations for review.
+
+For a tube with one planar bend, use `bent_round_tube` as the base. The corner is where the two straight centrelines would meet. The circular arc is tangent to both straight legs, and `bend_radius_mm` is its centreline radius.
+
+```json
+{"shape":"bent_round_tube","start_mm":[0,0,0],"corner_mm":[100,0,0],
+ "end_mm":[100,60,0],"bend_radius_mm":20,"stock_ref":"TUBE-19"}
+```
+
+Each point can reference a shared node and the radius can use a parameter. Specify either `stock_ref` or `diameter_mm` and `wall_mm` as for a straight tube. The bend radius must exceed the tube's outside radius and leave a straight leg at each end. The cut list reports the tangent lengths, bend angle, arc length and nominal developed blank length. The geometry assumes a constant round section, and the blank length excludes process allowances for stretch, springback and trimming. The tube has square ends before any added solid operations.
+
+Add `start_cut` or `end_cut` to the tube base to trim the square blank. For example, `"start_cut":{"setback_mm":10,"angle_deg":45,"clock_deg":0}` positions the cut plane 10 mm inward at the tube centreline and tilts it 45 degrees from square. Use zero degrees for a square trim. Clocking defaults to zero. The reference direction is the cross product of global Z and the start-to-end axis, using global Y for a near-vertical tube. Positive clocking rotates toward the tube-local up direction. The plane must fit inside the blank, and two planes must leave a full cross-section between them.
+
+Run `export_drawing` in an individual tube session for an A4 SVG sheet with tube-local elevation, plan and axial projections, stock notes, and the nominal blank length and modeled axial extent. The projections show the modeled silhouette. Use the source recipe for exact cut geometry.
+
+For a fishmouth, place both source recipes in the same datum, then run `{"command":"cope_tube","id":"outboard-cope","host_session":"outboard-cup","radial_allowance_mm":0.2}` in the tube session. The cutter uses the untrimmed cylindrical outside envelope of the host base, with the allowance added to the radius. The host's bore, trims and other operations do not shape the cut. Use `inspect_boolean_operands` and `refresh_boolean_operand` to audit and refresh the linked snapshot after a host recipe edit.
 
 Use `set_solid` with a starting primitive and an ordered list of `add`, `subtract`, and `intersect` operations. Boxes accept `min_mm` and `max_mm` XYZ coordinates and an optional `radius_mm` for rounded XY corners. Use a cylinder's `diameter_mm` with either `start_mm` and `end_mm` XYZ endpoints or `center_mm: [x, y]` and `z_mm: [bottom, top]` for vertical cylinders.
 
@@ -241,6 +403,8 @@ New Boolean operations keep their source session and get an ID if one was omitte
 {"command":"refresh_boolean_operand","id":"pin-clearance"}
 ```
 
+Use `{"command":"inspect_boolean_operands","project_wide":true}` to find embedded operands whose direct source recipes have changed. The report includes the target session and operation ID for refresh, and distinguishes missing sources from legacy snapshots with no source link. Shared parameter and node references already resolve against the active project values.
+
 For an older named snapshot, pass `other_session` once to record its source. You can also use this field to select a replacement source. Refresh preserves the operation, its padding and expressions, and its position in the recipe. If the updated geometry fails validation, the saved solid stays as it was.
 
 ## Look up fasteners and check a join
@@ -295,7 +459,108 @@ Use `rotation_deg: [x, y, z]` to rotate around the source origin in X, then Y, t
 
 The viewer remembers hidden placements per project and assembly in the current browser and viewer address. To make a reusable display group, hide its parts, expand **Display groups**, and use **Group hidden parts**. The group button shows or hides those placements together. Display groups only affect presentation, including when the same placements also belong to a subassembly.
 
-Use `parameter_overrides` on a placement of an expression-backed solid to supply numeric values for existing project parameters at that placement. For example, two placements of a tube recipe can share its diameter and wall thickness while setting `{"tube_length_mm":220}` and `{"tube_length_mm":310}`. Dependent expressions are evaluated in each placement. Exporting the source session uses its own recipe and project values, so materialize an individual size in a source session if it needs a standalone manufacturing export.
+Use one expression-backed source when parts share the same construction. For example, 124 mm and 116 mm wishbones can share a recipe for the same tube stock and bearing eyes while using separate pickup reaches. Define `arm_reach_mm` with `set_parameters` and reference it in the source recipe. Give each placement a stable ID and supply numeric `parameter_overrides` for the dimensions that differ.
+
+```json
+{
+  "command": "set_assembly",
+  "assembly": {
+    "name": "Wishbone size variants",
+    "items": [
+      { "id": "upper", "session": "wishbone", "translation_mm": [0, 0, 100],
+        "parameter_overrides": { "arm_reach_mm": 124 } },
+      { "id": "lower", "session": "wishbone",
+        "parameter_overrides": { "arm_reach_mm": 116 } }
+    ]
+  }
+}
+```
+
+Dependent expressions are evaluated for each placement. Omitted parameters inherit the project values. Use `patch_assembly` with an `update` for the placement ID and the desired `parameter_overrides` map in `changes` to resize one numeric instance. Exporting the source session uses its own recipe and project values, so materialize an individual size in a source session if it needs a standalone manufacturing export.
+
+### Datum-driven placements
+
+Use `set_datums` to save named points and axes. A point can be a coordinate array, a named project node, or an alias of another point datum. An axis uses named start, end, and roll points. Its local +X points from start to end; the roll point fixes local +Y in their plane.
+
+```json
+{"command":"set_nodes","nodes_mm":{"frame-pickup":[120,0,0]}}
+{"command":"set_datums","datums":{
+  "outboard":{"kind":"point","position_mm":[0,0,0]},
+  "inboard":{"kind":"point","position_mm":{"node":"frame-pickup"}},
+  "roll":{"kind":"point","position_mm":[0,0,20]},
+  "arm-axis":{"kind":"axis","from":"outboard","to":"inboard","roll":"roll"}
+}}
+{"command":"patch_assembly","items":[
+  {"action":"update","id":"upper-arm","changes":{"datum_axis":"arm-axis","datum_parameters":{"arm_reach_mm":"arm-axis"}}}
+]}
+{"command":"set_nodes","nodes_mm":{"frame-pickup":[120,12,4]}}
+```
+
+Run each line as its own command or send them as a batch. In MCP, use the same tool names and fields without the `command` field. The example assumes the assembly has an `upper-arm` placement whose source uses the project parameter `arm_reach_mm`, with no numeric override for that parameter. A parameter can have one override, either numeric or datum-driven.
+
+`datum_axis` supplies the placement frame in its parent assembly. Numeric rotation and translation are local offsets in that frame. `datum_parameters` binds source dimensions to named axis lengths on the 0.001 mm geometry grid. `list_datums` reports the authored definitions and full-precision resolved points, lengths, and frames. A solid recipe can also use `{"datum_ref":"arm-axis","field":"length_mm"}` directly as a geometry scalar.
+
+Use `analysis_snapshot` to inspect resolved leaf paths, datum IDs, transforms, and source parameter values, and `check_assembly_clearance` to check those placements at the saved or supplied pose. The viewer shows the selected placement's bindings and resolved lengths in the Assembly panel. A saved datum edit updates the snapshot revision, so regenerate external results for the new inputs.
+
+#### Reposition a damper between two mounts
+
+The same pattern works for any component whose installed pose and length depend on two attachment points. In this example, the damper envelope starts at its local origin and runs along local +X. The frame and link mount datums define its ends. A third point fixes roll, and the placement uses the resulting axis for both its pose and installed length.
+
+Run the following from the toolkit root. It creates a fresh temporary project.
+
+```powershell
+$cad = (Resolve-Path './atk-cad/target/release/atk-cad-cli.exe').Path
+$project = Join-Path ([System.IO.Path]::GetTempPath()) ("atk-cad-damper-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $project | Out-Null
+
+$fixture = @'
+{
+  "command": "project_batch",
+  "commands": [
+    {"session":"damper","request":{
+      "command":"set_parameters","parameters":{"installed_length_mm":120}
+    }},
+    {"session":"damper-review","request":{
+      "command":"set_nodes","nodes_mm":{
+        "frame-mount":[0,0,0],"link-mount":[120,0,0],"mount-roll":[0,0,20]
+      }
+    }},
+    {"session":"damper-review","request":{
+      "command":"set_datums","datums":{
+        "frame-eye":{"kind":"point","position_mm":{"node":"frame-mount"}},
+        "link-eye":{"kind":"point","position_mm":{"node":"link-mount"}},
+        "eye-roll":{"kind":"point","position_mm":{"node":"mount-roll"}},
+        "damper-span":{"kind":"axis","from":"frame-eye","to":"link-eye","roll":"eye-roll"}
+      }
+    }},
+    {"session":"damper","request":{
+      "command":"set_solid","solid":{
+        "name":"Damper envelope","operations":[],
+        "base":{"shape":"cylinder","start_mm":[0,0,0],
+          "end_mm":[{"param":"installed_length_mm"},0,0],"diameter_mm":18}
+      }
+    }},
+    {"session":"damper-review","request":{
+      "command":"set_assembly","assembly":{"name":"Damper mount review","items":[
+        {"id":"damper","session":"damper","datum_axis":"damper-span",
+          "datum_parameters":{"installed_length_mm":"damper-span"}}
+      ]}
+    }}
+  ]
+}
+'@
+& $cad --project $project --session damper-review --command $fixture
+```
+
+Compare the resolved placement before and after moving the link mount. The placement ID and source recipe stay the same. The local +X direction turns toward the new mount, the frame end remains at the origin, and the installed length changes from 120 mm to about 121.396 mm.
+
+```powershell
+& $cad --project $project --session damper-review --command '{"command":"analysis_snapshot"}'
+& $cad --project $project --session damper-review --command '{"command":"set_nodes","nodes_mm":{"link-mount":[120,16,9]}}'
+& $cad --project $project --session damper-review --command '{"command":"analysis_snapshot"}'
+```
+
+Open the `damper-review` session in the viewer, select the damper in the Assembly tree, and expand **Placement details** to inspect **Datum bindings**. The **Datums** panel lets you inspect the axis and its defining points. This example demonstrates a bound envelope. When authoring a mount interface, model the mating geometry and check alignment at both ends separately from interference.
 
 Edit existing sessions by default. Use `patch_solid` or `patch_assembly` for localized changes, and keep operation and placement IDs stable when replacing a recipe. Use viewer display groups to organize inspection. Use a subassembly when several parts need a shared placement, motion, check, or reuse boundary.
 
@@ -313,6 +578,8 @@ Open **Interact** in a joint-backed assembly. Click a joint's viewport node to a
 
 ### Check selected assembly placements
 
+Use `{"command":"assembly_bom","placements":["lower-aft","lower-aft-pin-stack"]}` to list sourced hardware, custom parts and components with unknown procurement details. Omit `placements` for the full assembly. Nested groups include their descendants, and repeated or overlapping paths count each placement once. Rows group the same source session with equal parameter overrides and include the individual placement paths. Classification uses saved part specifications.
+
 For a targeted clearance check, pass placement paths on both sides of `scopes`:
 
 ```json
@@ -323,13 +590,106 @@ For a targeted clearance check, pass placement paths on both sides of `scopes`:
 
 Use the slash-qualified placement IDs returned by `analysis_snapshot`. A group path selects all its descendant leaves. Both lists must be nonempty. Repeated selections on one side count once, and any leaf selected on both sides is an error. Unknown paths are rejected. The check compares only cross-scope pairs and preserves the unscoped report's pair order and orientation. Supply `pose` as usual to override saved joint positions.
 
+### Export an installed assembly section
+
+To review an installed joint, export a section through its axis using selected assembly placement paths:
+
+```json
+{"command":"export_assembly_section","placements":["joint/clevis","joint/pin-stack"],
+ "plane":{"origin_mm":[0,0,0],"axis":[1,0,0],"radial":[0,1,0]},
+ "output_path":"joint-section.svg"}
+```
+
+`origin_mm`, `axis`, and `radial` use assembly coordinates. The radial direction sets the side of the axis shown above the centreline. Use an optional `pose` override just as with clearance checks. The SVG and command response identify each body and show the axial and radial bounds of its cut, measured from the supplied origin. A selected body outside the cutting plane is listed with no section bounds. Bounds describe the finished cut geometry and do not represent fit tolerances or clearance measurements.
+
+Set `explode_axial_mm` to a map of selected leaf placement paths and signed display offsets, such as `{"joint/pin-stack/pin":-50,"joint/pin-stack/nut":20}`. The exploded sheet spreads the cut contours along the section axis and retains their assembled bounds in the measurements. The command also returns each applied display offset.
+
+### Measure weldment fit-up
+
+```json
+{"command":"check_weld_fit","fit":{"pairs":[["fore-arm","bearing-cup"],["aft-arm","bearing-cup"]],"search_mm":3}}
+```
+
+List pairs of leaf placements in an assembly. Each pair may use nested placement paths and receives a geometric intersection volume and a minimum surface distance if it falls below the search limit. A null distance means no closer points were found within that range. Optional `pose` overrides use the same joint positions as a clearance check.
+
+Use the two measurements together to distinguish overlap from separation. Minimum distance can be zero at a single point and does not quantify a continuous weld seam, contact area, consumables, process allowances, or acceptable weld fit-up.
+
+### Measure an installed pin stack
+
+```json
+{"command":"check_joint_stack","stack":{
+  "pin":{"placement":"joint/pin","thread_feature":"thread-envelope"},
+  "stack":[
+    {"id":"ear-1","placement":"joint/clevis","span_feature":"ear-1",
+     "bore_feature":"pin-hole","support":true},
+    {"id":"spacer","placement":"joint/spacer","bore_feature":"bore"},
+    {"id":"ear-2","placement":"joint/clevis","span_feature":"ear-2",
+     "bore_feature":"pin-hole","support":true}
+  ],
+  "locknut":{"id":"nut","placement":"joint/nut","bore_feature":"bore"},
+  "projection_tolerances":{"tip_offset_mm":[-0.2,0.1],"locknut_face_offset_mm":[-0.1,0.4]}
+}}
+```
+
+Order the members from the pin head toward the thread tip. By default the pin uses its base cylinder as its grip. Set `grip_feature` to use a named additive cylinder instead. The grip cylinder starts at the head bearing face and its endpoints set the direction for axial measurements. The named `thread_feature` is an additive cylinder representing the thread envelope.
+
+The report measures each installed member using its finished solid's axial extent. Set `span_feature` to measure a named additive cylinder or planar panel, such as one ear on a shared clevis. A named span uses the authored feature before subsequent cuts. Optional `bore_feature` names a subtractive cylinder whose axis and nominal diameter are compared with the pin. Select two or more members with `support: true` to report the support gap, centre span, outer span and grip shortfall across the supports. The `pose` object inside the command's `stack` argument can override the root assembly's saved joint positions.
+
+Positive seating gaps are axial separation and negative gaps are axial overlap. These estimates do not measure radial contact or prove physical seating. Thread projection is measured from the outer nut face to the thread envelope tip. Optional tolerances are independent signed deviations for those two axial endpoints. Without them the output gives nominal projection only. Thread-envelope overlap does not account for the thread form or prove usable engagement.
+
+### Check straight withdrawal or tool access
+
+```json
+{"command":"check_service_access","access":{
+  "moving":["joint/pin","joint/head-washer"],
+  "obstacles":["joint/clevis","joint/bearing","frame/nearby-bracket"],
+  "translation_mm":[-70,0,0]
+}}
+```
+
+Select installed parts or modeled tool envelopes by full assembly placement path. The translation is in assembly coordinates and starts at the saved pose, with optional root joint overrides in `access.pose`. Include every fixed body that could block the action. To represent a prior removal, leave that part out of the obstacle scope. Multiple moving parts travel together.
+
+The report checks the starting geometry and the continuous straight swept volume separately. It reports contact by placement, body, overlap volume, and assembly-space bounds. The swept overlap measures occupied volume along the whole path. It is not the instantaneous overlap at any single position. Include any required service allowance in the moving geometry. This check does not model rotation, compliance, wrench leverage, or omitted obstacles.
+
+Use `access.pose_cases` to check named start poses in one request, such as `{"installed":{},"partially-withdrawn":{"withdraw":20}}`. Case positions override `access.pose` and the saved root pose. Each result includes the effective pose and individual blocker reports. The series is clear when every case clears.
+
+An optional `access.initial_contacts` list describes specific allowed overlaps in the starting geometry:
+
+```json
+[{"id":"head-seat","moving":"joint/pin","obstacle":"joint/head-washer",
+  "region_mm":{"min":[-26,-8,-8],"max":[-24,8,8]},"max_volume_mm3":3}]
+```
+
+Each rule names one pair of selected single-body leaves and a region in assembly coordinates. A rule allows only the portion of the starting intersection inside that box, up to the stated volume. The report distinguishes allowed, absent, and over-limit contacts. Intersections elsewhere on the same pair and newly occupied overlap from the sweep remain blockers.
+
+### Render selected assembly components
+
+Run `export_render` in the assembly session. Use placement paths from `analysis_snapshot`, including nested paths such as `front-frame/left-rail`. Selecting a group includes its descendants. Omit `placements` to render the whole model.
+
+```json
+{"command":"export_render","placements":["front-frame/left-rail","steering"],
+ "assembly_frame":true,"output_path":"front-frame-review.png"}
+```
+
+Use `assembly_frame: true` for each selection in a comparison of the same assembly pose. The render keeps the full assembly's framing and draws only the selected components. By default each image fits the selected geometry. Relative output paths resolve from the project directory.
+
 ### Preview results from an external solver
 
 Run `{"command":"analysis_snapshot"}` against a saved assembly through the CLI or MCP. It returns schema version `1`, the session and revision, units, parameters, joints, current joint positions, and leaf placements with stable IDs. Placement source sessions can be queried separately for modeled hardpoints and other features. Transforms map source-part coordinates to assembly coordinates. The three `axes` vectors are world directions of the source X, Y and Z axes, and `translation_mm` is the world position of the source origin.
 
 Run `list_features` or `measure_features` with a `placement` ID in the assembly session to query evaluated features in that placement's source coordinates, including its parameter overrides. Use the placement transform from the snapshot to map those coordinates into the assembly.
 
-An external program can write results with the same session and revision. Set `schema_version` to `1` and supply `frames` containing a `label`, an object `placements` keyed by leaf placement ID, and optional numeric `metrics`. Placement transforms use the snapshot's convention and are absolute. Each frame starts from the saved assembly pose. Import the JSON using **External analysis** in the viewer and select a frame to inspect it. Results are temporary and tied to the originating model revision. Physical constraints and the choice of metrics are owned by the external solver.
+The external solver owns its constraints and calculations. Use `register_kinematics`, `list_kinematics`, and `inspect_kinematics` through CLI or MCP to save and inspect runs in the [kinematics result format](docs/kinematics-results.md). In the assembly viewer, open **Kinematics**, select a run, then use its named poses, timeline, plot or sample table. A run from an older CAD revision retains its readings and diagnostics with geometry playback disabled.
+
+Run the [external hinge example](tests/fixtures/kinematics/hinge_sweep.py) with a checkout-built CLI and a new temporary project directory to create a saved eight-sample sweep. Open the viewer on session `hinge-review`.
+
+```powershell
+$project = Join-Path ([System.IO.Path]::GetTempPath()) ("atk-cad-hinge-" + [guid]::NewGuid())
+python ./atk-cad/tests/fixtures/kinematics/hinge_sweep.py --cli ./atk-cad/target/release/atk-cad-cli.exe --project $project
+& ./atk-cad/target/release/atk-cad.exe --project $project --session hinge-review --headless
+```
+
+The original illustrative frame format below can be adapted by adding provenance, a sweep, explicit sample statuses, and declared series.
 
 ```json
 {"schema_version":1,"session":"car","revision":"<copy from snapshot>","frames":[

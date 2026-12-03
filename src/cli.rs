@@ -1,15 +1,23 @@
 use crate::assembly::{Assembly, AssemblyInput, JointInput};
 use crate::checks::{self, Step};
 use crate::construction::{self, Patch};
+use crate::datum::DatumDefinition;
 use crate::model::{Part, PartInput};
+use crate::mounting::{self, MountPlacement};
 use crate::parameters::{self, Parameters};
-use crate::solid::{SolidInput, SolidModel};
+use crate::part_spec::{self, PartSpec};
+use crate::solid::{MirrorThreadHand, SolidInput, SolidModel};
+use crate::step_import::{self, StepUnitPolicy};
 use crate::storage::{
     ASSEMBLY_VERSION, Model, PARAMETRIC_SOLID_VERSION, SOLID_VERSION, document_version,
     folder_document, list_sessions, load_model, load_model_and_recipe, load_model_with_parameters,
-    load_parametric_recipe, load_part, normalize_folder, open_project, session_dir,
+    load_parametric_recipe, load_part, load_saved_solid_recipe, normalize_folder, open_project,
+    session_dir,
 };
-use crate::{drawing, fastener, library, mcp, measurement, query, recording, step, workspace};
+use crate::{
+    drawing, fastener, library, mcp, measurement, preview, query, recording, step, thumbnail,
+    workspace,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -43,15 +51,50 @@ enum Command {
     SetSolid {
         solid: Value,
     },
+    ImportStep {
+        source_path: PathBuf,
+        name: String,
+        units: StepUnitPolicy,
+        rotation_deg: [f64; 3],
+        #[serde(default)]
+        translation_mm: [f64; 3],
+    },
     BooleanSolid {
         op: SolidBoolean,
         other_session: String,
         id: Option<String>,
         padding_mm: Option<Value>,
     },
+    CopeTube {
+        host_session: String,
+        id: String,
+        radial_allowance_mm: Value,
+    },
+    TrimToDatum {
+        id: String,
+        host_session: String,
+        datum: String,
+        offset_mm: f64,
+        keep_normal_side: bool,
+    },
+    MirrorSolid {
+        source_session: String,
+        name: String,
+        plane_origin_mm: Value,
+        normal: Value,
+        thread_hand: MirrorThreadHand,
+    },
     RefreshBooleanOperand {
         id: String,
         other_session: Option<String>,
+    },
+    InspectBooleanOperands {
+        #[serde(default)]
+        project_wide: bool,
+    },
+    TubeCutList,
+    CheckWeldFit {
+        fit: crate::weld_fit::WeldFitInput,
     },
     PadSolid {
         padding_mm: Value,
@@ -60,6 +103,18 @@ enum Command {
         parameters: serde_json::Map<String, Value>,
     },
     ListParameters,
+    SetNodes {
+        nodes_mm: std::collections::BTreeMap<String, [f64; 3]>,
+    },
+    ListNodes,
+    SetDatums {
+        datums: BTreeMap<String, DatumDefinition>,
+    },
+    ListDatums,
+    SetTubeStock {
+        stock: BTreeMap<String, parameters::TubeStockDefinition>,
+    },
+    ListTubeStock,
     SetAssembly {
         assembly: AssemblyInput,
     },
@@ -77,10 +132,28 @@ enum Command {
         id: Option<String>,
     },
     AnalysisSnapshot,
+    RegisterKinematics {
+        id: String,
+        bundle: Value,
+    },
+    ListKinematics,
+    InspectKinematics {
+        id: String,
+    },
+    AssemblyBom {
+        #[serde(default)]
+        placements: Vec<String>,
+    },
     CheckAssemblyClearance {
         #[serde(default)]
         pose: BTreeMap<String, f64>,
         scopes: Option<crate::assembly::ClearanceScopes>,
+    },
+    CheckJointStack {
+        stack: crate::joint_stack::JointStackInput,
+    },
+    CheckServiceAccess {
+        access: crate::service_access::ServiceAccessInput,
     },
     CheckMotion {
         joint: String,
@@ -96,6 +169,9 @@ enum Command {
     PatchAssembly {
         items: Vec<Patch>,
     },
+    PlaceByDatum {
+        placement: MountPlacement,
+    },
     TraceParameter {
         name: String,
     },
@@ -105,6 +181,10 @@ enum Command {
     SetFolder {
         folder: String,
     },
+    SetPartSpec {
+        spec: PartSpec,
+    },
+    PartReport,
     ListTrash,
     TrashWorkspace,
     RestoreWorkspace,
@@ -127,7 +207,26 @@ enum Command {
     ExportStep {
         output_path: Option<PathBuf>,
     },
+    ExportRender {
+        #[serde(default)]
+        placements: Vec<String>,
+        #[serde(default)]
+        assembly_frame: bool,
+        output_path: Option<PathBuf>,
+    },
     ExportDrawing {
+        output_path: Option<PathBuf>,
+        section_feature: Option<String>,
+        #[serde(default)]
+        include_part_spec: bool,
+    },
+    ExportAssemblySection {
+        placements: Vec<String>,
+        plane: crate::assembly_section::SectionPlane,
+        #[serde(default)]
+        pose: BTreeMap<String, f64>,
+        #[serde(default)]
+        explode_axial_mm: BTreeMap<String, f64>,
         output_path: Option<PathBuf>,
     },
     ExportStl {
@@ -284,7 +383,13 @@ fn run() -> Result<ExitCode, String> {
 fn add_output_path(request: &mut Value, output: OsString) -> Result<(), String> {
     if !matches!(
         request["command"].as_str(),
-        Some("export_step" | "export_stl" | "export_drawing")
+        Some(
+            "export_step"
+                | "export_stl"
+                | "export_drawing"
+                | "export_render"
+                | "export_assembly_section"
+        )
     ) {
         return Err("--output requires a single export command".into());
     }
@@ -451,6 +556,22 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             replace_file(&folder_document(directory), &format!("{assignment}\n"))?;
             Ok(assignment)
         }
+        Command::SetPartSpec { spec } => {
+            let document = spec.into_document()?;
+            let _lock = workspace::lock_active(project_directory(directory)?, directory)?;
+            let name = part_spec_name(directory)?;
+            let content =
+                serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+            replace_file(
+                &part_spec::document_path(directory),
+                &format!("{content}\n"),
+            )?;
+            Ok(document.report(&name))
+        }
+        Command::PartReport => {
+            let name = part_spec_name(directory)?;
+            part_spec::report(directory, &name)
+        }
         Command::ListFasteners => Ok(fastener::list()),
         Command::InspectFastener { size } => fastener::inspect(&size),
         Command::CheckFastenerJoin { join } => {
@@ -464,6 +585,17 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             Ok(inspect(&part))
         }
         Command::SetSolid { solid } => save_solid(directory, &model_path, solid),
+        Command::ImportStep {
+            source_path,
+            name,
+            units,
+            rotation_deg,
+            translation_mm,
+        } => {
+            let source = project_directory(directory)?.join(source_path);
+            let recipe = step_import::recipe(&source, &name, units, rotation_deg, translation_mm)?;
+            save_solid(directory, &model_path, recipe)
+        }
         Command::BooleanSolid {
             op,
             other_session,
@@ -500,11 +632,148 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
                 .or_else(|| snapshot["source_session"].as_str().map(str::to_owned))
                 .ok_or("This snapshot has no source session. Supply other_session to adopt it.")?;
             let source = session_dir(project, &session)?.join("part.json");
+            if snapshot.get("fishmouth_allowance_mm").is_some()
+                && same_model_path(&source, &model_path)
+            {
+                return Err("Cope target and host must be separate sessions".into());
+            }
             let other = load_solid_recipe(&source, "Boolean operands must be constructed solids")
                 .map_err(|error| format!("Operand '{session}': {error}"))?;
             snapshot["solid"] = other;
             snapshot["source_session"] = json!(session);
             save_locked_solid(directory, &model_path, project, recipe)
+        }
+        Command::CopeTube {
+            host_session,
+            id,
+            radial_allowance_mm,
+        } => {
+            if radial_allowance_mm.is_null() {
+                return Err(
+                    "Fishmouth radial allowance must be a number or numeric expression".into(),
+                );
+            }
+
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let mut recipe = load_solid_recipe(&model_path, "Open a constructed tube")?;
+            if recipe["base"]["shape"] != "round_tube" {
+                return Err("Cope target requires a straight round-tube base".into());
+            }
+
+            let host_path = session_dir(project, &host_session)?.join("part.json");
+            if same_model_path(&host_path, &model_path) {
+                return Err("Cope target and host must be separate sessions".into());
+            }
+
+            let host = load_solid_recipe(&host_path, "Cope host requires a constructed solid")
+                .map_err(|error| format!("Host '{host_session}': {error}"))?;
+            let mut tool = construction_snapshot(host, None, Some(&host_session));
+            tool["fishmouth_allowance_mm"] = radial_allowance_mm;
+            recipe["operations"]
+                .as_array_mut()
+                .ok_or("Missing solid operations")?
+                .push(json!({"op":"subtract","tool":tool,"id":id}));
+            save_locked_solid(directory, &model_path, project, recipe)
+        }
+        Command::TrimToDatum {
+            id,
+            host_session,
+            datum,
+            offset_mm,
+            keep_normal_side,
+        } => {
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let mut recipe = load_solid_recipe(&model_path, "Open a constructed trim target")?;
+            let host_directory = session_dir(project, &host_session)?;
+            if same_model_path(&host_directory.join("part.json"), &model_path) {
+                return Err("Face trim target and host must be separate sessions".into());
+            }
+            part_spec_name(&host_directory)?;
+            let spec = part_spec::load_document(&host_directory)?
+                .ok_or_else(|| format!("Host '{host_session}' has no part specification"))?;
+            let Some(part_spec::MountingDatum::Plane { origin_mm, normal }) =
+                spec.mounting_datum(&datum)
+            else {
+                return Err(format!(
+                    "Host '{host_session}' has no plane datum '{datum}'"
+                ));
+            };
+
+            let sign = if keep_normal_side { 1.0 } else { -1.0 };
+            let trim = json!({"op":"planar_trim","id":id,"origin_mm":origin_mm,
+                "normal":normal.map(|value| value * sign),"offset_mm":offset_mm * sign,
+                "face_reference":{"host_session":host_session,"datum":datum}});
+            let operations = recipe["operations"]
+                .as_array_mut()
+                .ok_or("Missing solid operations")?;
+            if let Some(existing) = operations
+                .iter_mut()
+                .find(|operation| operation["id"] == id)
+            {
+                if existing["op"] != "planar_trim" || existing["face_reference"].is_null() {
+                    return Err(format!(
+                        "Operation '{id}' already exists and is not a linked face trim"
+                    ));
+                }
+                *existing = trim;
+            } else {
+                operations.push(trim);
+            }
+            save_locked_solid(directory, &model_path, project, recipe)
+        }
+        Command::MirrorSolid {
+            source_session,
+            name,
+            plane_origin_mm,
+            normal,
+            thread_hand,
+        } => {
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let source_path = session_dir(project, &source_session)?.join("part.json");
+            if same_model_path(&source_path, &model_path) {
+                return Err("Mirror source and target must be separate sessions".into());
+            }
+            let solid =
+                load_solid_recipe(&source_path, "Mirror source requires a constructed solid")?;
+            let recipe = json!({"name":name,"operations":[],"base":{
+                "shape":"mirrored_solid","source_session":source_session,"solid":solid,
+                "plane_origin_mm":plane_origin_mm,"normal":normal,"thread_hand":thread_hand
+            }});
+            save_locked_solid(directory, &model_path, project, recipe)
+        }
+        Command::InspectBooleanOperands { project_wide } => {
+            let project = project_directory(directory)?;
+            let sessions = if project_wide {
+                list_sessions(project)
+            } else {
+                let session = directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("session-"))
+                    .ok_or("Open a saved session")?;
+                vec![session.to_owned()]
+            };
+            inspect_boolean_operands(project, &sessions)
+        }
+        Command::TubeCutList => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let model = load_model_with_parameters(&model_path, &parameters)?;
+            let pieces = match model {
+                Model::Assembly(assembly) => assembly.tube_cut_list(project, &parameters)?,
+                Model::Solid(solid) => solid.tube_cut_entry()?.into_iter().collect(),
+                Model::Part(_) => Vec::new(),
+            };
+            Ok(json!({"pieces":pieces}))
+        }
+        Command::CheckWeldFit { fit } => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            fit.measure(&assembly, project, &parameters)
         }
         Command::PadSolid { padding_mm } => {
             let project = project_directory(directory)?;
@@ -521,6 +790,43 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         }
         Command::SetParameters { parameters } => {
             set_parameters(project_directory(directory)?, parameters)
+        }
+        Command::SetNodes { nodes_mm } => {
+            let updates = parameters::node_updates(nodes_mm)?;
+            let (candidate, validated_sessions) =
+                update_parameters(project_directory(directory)?, updates, true)?;
+            Ok(json!({"nodes_mm":candidate.nodes(),"validated_sessions":validated_sessions}))
+        }
+        Command::ListNodes => {
+            let parameters = Parameters::load(project_directory(directory)?)?;
+            Ok(json!({"nodes_mm":parameters.nodes()}))
+        }
+        Command::SetDatums { datums } => {
+            set_datums(project_directory(directory)?, datums)
+        }
+        Command::ListDatums => {
+            let parameters = Parameters::load(project_directory(directory)?)?;
+            Ok(json!({"definitions":parameters.datum_definitions(),"datums":parameters.datums()}))
+        }
+        Command::SetTubeStock { stock } => {
+            if stock.is_empty() {
+                return Err("Supply at least one tube stock definition".into());
+            }
+
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let current = Parameters::load(project)?;
+            let mut updated = current.tube_stock().clone();
+            updated.extend(stock);
+            let candidate = current
+                .with_definitions(current.definitions().clone())?
+                .with_tube_stock(updated)?;
+            let validated_sessions = save_parameter_candidate(project, &current, &candidate, true)?;
+            Ok(json!({"stock":candidate.tube_stock(),"validated_sessions":validated_sessions}))
+        }
+        Command::ListTubeStock => {
+            let parameters = Parameters::load(project_directory(directory)?)?;
+            Ok(json!({"stock":parameters.tube_stock()}))
         }
         Command::SetAssembly { assembly } => {
             let assembly = Assembly::new(assembly)?;
@@ -555,14 +861,23 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             let assembly = load_assembly(&model_path)?;
             checks::run(&assembly, project, &parameters, id.as_deref())
         }
-        Command::AnalysisSnapshot => {
+        Command::AssemblyBom { placements } => {
             let project = project_directory(directory)?;
-            let session = directory
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix("session-"))
-                .ok_or("Expected a session directory")?;
-            crate::external_analysis::snapshot(project, session)
+            let assembly = crate::storage::load_saved_assembly(&model_path)?
+                .ok_or("Open an assembly session for a bill of materials")?;
+            assembly.input.bill_of_materials(project, &placements)
+        }
+        Command::AnalysisSnapshot => {
+            crate::external_analysis::snapshot(project_directory(directory)?, session_id(directory)?)
+        }
+        Command::RegisterKinematics { id, bundle } => {
+            crate::kinematics::register(project_directory(directory)?, session_id(directory)?, &id, bundle)
+        }
+        Command::ListKinematics => {
+            crate::kinematics::list(project_directory(directory)?, session_id(directory)?)
+        }
+        Command::InspectKinematics { id } => {
+            crate::kinematics::inspect(project_directory(directory)?, session_id(directory)?, &id)
         }
         Command::CheckAssemblyClearance { pose, scopes } => {
             let project = project_directory(directory)?;
@@ -574,6 +889,18 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
                 }
                 None => assembly.check_assembly_clearance(project, &parameters, &pose),
             }
+        }
+        Command::CheckJointStack { stack } => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            stack.measure(&assembly, project, &parameters)
+        }
+        Command::CheckServiceAccess { access } => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            access.check(&assembly, project, &parameters)
         }
         Command::CheckMotion { joint, pose } => {
             let project = project_directory(directory)?;
@@ -611,6 +938,14 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             let input = serde_json::from_value(input)
                 .map_err(|error| format!("Invalid assembly patch: {error}"))?;
             save_assembly(directory, &model_path, project, Assembly::new(input)?)
+        }
+        Command::PlaceByDatum { placement } => {
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let assembly = load_assembly(&model_path)?;
+            let (assembly, report) = mounting::place(assembly, project, placement)?;
+            save_assembly(directory, &model_path, project, assembly)?;
+            Ok(json!({"placement":report}))
         }
         Command::TraceParameter { name } => {
             construction::trace_parameter(project_directory(directory)?, &name)
@@ -651,15 +986,56 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             replace_file(&path, &content)?;
             Ok(json!({"path":path,"format":"STEP AP214"}))
         }
-        Command::ExportDrawing { output_path } => {
+        Command::ExportDrawing {
+            output_path,
+            section_feature,
+            include_part_spec,
+        } => {
             let _lock = workspace::lock(project_directory(directory)?)?;
-            let Model::Part(part) = load_model(&model_path)? else {
-                return Err("Engineering drawings require a profile-based part".into());
+            let spec_notes = if include_part_spec {
+                if section_feature.is_none() {
+                    return Err("include_part_spec requires a named section_feature".into());
+                }
+                let specification = part_spec::load_document(directory)?
+                    .ok_or("Save a part specification before including it in a section drawing")?;
+                specification.drawing_notes()
+            } else {
+                Vec::new()
+            };
+            let content = match (load_model(&model_path)?, section_feature) {
+                (Model::Solid(solid), Some(feature)) => {
+                    drawing::export_coaxial_section(&solid, &feature, &spec_notes)?
+                }
+                (_, Some(_)) => {
+                    return Err("A coaxial section drawing requires a constructed solid".into());
+                }
+                (Model::Part(part), None) => drawing::export(&part),
+                (Model::Solid(solid), None) => drawing::export_tube(&solid)?,
+                (Model::Assembly(_), None) => {
+                    return Err("Open a part or straight tube session to export a drawing".into());
+                }
             };
             let path = export_path(directory, output_path, "drawing.svg", &["svg"])?;
-            let content = drawing::export(&part);
             replace_file(&path, &content)?;
             Ok(json!({"path":path,"format":"A4 landscape SVG"}))
+        }
+        Command::ExportAssemblySection {
+            placements,
+            plane,
+            pose,
+            explode_axial_mm,
+            output_path,
+        } => {
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let path = export_path(directory, output_path, "assembly-section.svg", &["svg"])?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            let bodies = assembly.section_bodies(project, &parameters, placements, &pose)?;
+            let (sheet, sections) =
+                crate::assembly_section::export(&bodies, &plane, &explode_axial_mm)?;
+            replace_file(&path, &sheet)?;
+            Ok(json!({"path":path,"format":"SVG","sections":sections}))
         }
         Command::ExportStl { flip, output_path } => {
             let _lock = workspace::lock(project_directory(directory)?)?;
@@ -673,6 +1049,35 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             replace_file(&path, &content)?;
             Ok(
                 json!({"path":path,"format":"STL","units":"mm","triangle_count":mesh.triangles.len()}),
+            )
+        }
+        Command::ExportRender {
+            placements,
+            assembly_frame,
+            output_path,
+        } => {
+            let project = project_directory(directory)?;
+            let _lock = workspace::lock(project)?;
+            let path = export_path(directory, output_path, "render.png", &["png"])?;
+            let parameters = Parameters::load(project)?;
+            let model = load_model_with_parameters(&model_path, &parameters)?;
+            let meshes = match model {
+                Model::Assembly(assembly) => {
+                    assembly.render_meshes(project, &parameters, &placements)?
+                }
+                _ if !placements.is_empty() || assembly_frame => {
+                    return Err("Render placements and assembly framing require an assembly".into());
+                }
+                Model::Part(part) => vec![(preview::geometry(&part)?, true)],
+                Model::Solid(solid) => vec![(solid.mesh().preview(), true)],
+            };
+
+            let content = thumbnail::render_review(&meshes, assembly_frame)?;
+            replace_bytes(&path, &content)?;
+            Ok(
+                json!({"path":path,"format":"PNG","size_px":thumbnail::REVIEW_SIZE,
+                "placements":placements,"assembly_frame":assembly_frame,
+                "component_count":meshes.iter().filter(|(_, visible)| *visible).count()}),
             )
         }
         Command::CheckInterference { other_session } => {
@@ -692,6 +1097,14 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             }
         }
     }
+}
+
+fn part_spec_name(directory: &Path) -> Result<String, String> {
+    let document = crate::storage::load_asset_document_from(directory)?;
+    if document.assembly.is_some() {
+        return Err("Part specifications require an individual part or solid session".into());
+    }
+    Ok(document.name)
 }
 
 fn export_path(
@@ -730,6 +1143,14 @@ fn measurement_model(
     load_assembly(path)?.placement_source(project, &parameters, placement)
 }
 
+fn session_id(directory: &Path) -> Result<&str, String> {
+    directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("session-"))
+        .ok_or_else(|| "Expected a session directory".into())
+}
+
 fn project_directory(directory: &Path) -> Result<&Path, String> {
     directory
         .parent()
@@ -748,10 +1169,35 @@ pub(crate) fn parameter_values(parameters: &Parameters) -> Value {
     json!(entries)
 }
 
+fn set_datums(project: &Path, datums: BTreeMap<String, DatumDefinition>) -> Result<Value, String> {
+    if datums.is_empty() {
+        return Err("Supply at least one project datum definition".into());
+    }
+
+    let _lock = workspace::lock(project)?;
+    let current = Parameters::load(project)?;
+    let mut definitions = current.datum_definitions().clone();
+    definitions.extend(datums);
+    let candidate = Parameters::new(Value::Object(current.definitions().clone()))?
+        .with_tube_stock(current.tube_stock().clone())?
+        .with_datums(definitions)?;
+    let validated_sessions = save_parameter_candidate(project, &current, &candidate, true)?;
+    Ok(json!({"datums":candidate.datums(),"validated_sessions":validated_sessions}))
+}
+
 fn set_parameters(
     project: &Path,
     updates: serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
+    let (candidate, validated_sessions) = update_parameters(project, updates, false)?;
+    Ok(json!({"parameters":parameter_values(&candidate),"validated_sessions":validated_sessions}))
+}
+
+fn update_parameters(
+    project: &Path,
+    updates: serde_json::Map<String, Value>,
+    changed_only: bool,
+) -> Result<(Parameters, Vec<String>), String> {
     if updates.is_empty() {
         return Err("Supply at least one parameter definition".into());
     }
@@ -760,8 +1206,17 @@ fn set_parameters(
     let current = Parameters::load(project)?;
     let mut definitions = current.definitions().clone();
     definitions.extend(updates);
-    let candidate = Parameters::new(Value::Object(definitions))?;
+    let candidate = current.with_definitions(definitions)?;
+    let validated_sessions = save_parameter_candidate(project, &current, &candidate, changed_only)?;
+    Ok((candidate, validated_sessions))
+}
 
+fn save_parameter_candidate(
+    project: &Path,
+    current: &Parameters,
+    candidate: &Parameters,
+    changed_only: bool,
+) -> Result<Vec<String>, String> {
     let mut validated_sessions = Vec::new();
     for session in list_sessions(project) {
         let path = session_dir(project, &session)?.join("part.json");
@@ -769,20 +1224,28 @@ fn set_parameters(
             continue;
         };
 
-        candidate
-            .resolve(&recipe)
-            .and_then(build_solid)
-            .map_err(|error| {
-                format!("Parameter update would invalidate session '{session}': {error}")
-            })?;
+        let session_error =
+            |error| format!("Parameter update would invalidate session '{session}': {error}");
+        let resolved = candidate.resolve(&recipe).map_err(session_error)?;
+        if changed_only && current.resolve(&recipe).is_ok_and(|old| old == resolved) {
+            continue;
+        }
+
+        build_solid(resolved).map_err(session_error)?;
         validated_sessions.push(session);
     }
 
-    crate::assembly::validate_parameterized_assemblies(project, &candidate)?;
-    let document = json!({"version":1,"parameters":candidate.definitions()});
+    crate::assembly::validate_parameterized_assemblies(project, candidate)?;
+    let mut document = json!({"version":1,"parameters":candidate.definitions()});
+    if !candidate.tube_stock().is_empty() {
+        document["tube_stock"] = json!(candidate.tube_stock());
+    }
+    if !candidate.datum_definitions().is_empty() {
+        document["datums"] = json!(candidate.datum_definitions());
+    }
     let content = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
     replace_file(&parameters::document_path(project), &format!("{content}\n"))?;
-    Ok(json!({"parameters":parameter_values(&candidate),"validated_sessions":validated_sessions}))
+    Ok(validated_sessions)
 }
 
 fn save_solid(directory: &Path, path: &Path, recipe: Value) -> Result<Value, String> {
@@ -803,6 +1266,12 @@ fn load_solid_recipe(path: &Path, wrong_model: &str) -> Result<Value, String> {
     }
 }
 
+fn same_model_path(first: &Path, second: &Path) -> bool {
+    first
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&second.to_string_lossy())
+}
+
 fn construction_snapshot(
     recipe: Value,
     padding_mm: Option<Value>,
@@ -816,6 +1285,47 @@ fn construction_snapshot(
         Some(padding_mm) => json!({"shape":"padded","source":source,"padding_mm":padding_mm}),
         None => source,
     }
+}
+
+fn inspect_boolean_operands(project: &Path, sessions: &[String]) -> Result<Value, String> {
+    let mut sources = BTreeMap::new();
+    let mut operands = Vec::new();
+    for session in sessions {
+        let path = session_dir(project, session)?.join("part.json");
+        let Some(recipe) = load_saved_solid_recipe(&path)
+            .map_err(|error| format!("Session '{session}': {error}"))?
+        else {
+            continue;
+        };
+
+        for (id, snapshot) in construction::embedded_operands(&recipe) {
+            let source_session = snapshot["source_session"].as_str();
+            let mut reason = None;
+            let status = if let Some(source_session) = source_session {
+                let source = sources.entry(source_session.to_owned()).or_insert_with(|| {
+                    let path = session_dir(project, source_session)?.join("part.json");
+                    load_saved_solid_recipe(&path)?
+                        .ok_or_else(|| "Source is not a constructed solid".to_owned())
+                });
+                match source {
+                    Ok(recipe) if *recipe == snapshot["solid"] => "current",
+                    Ok(_) => "stale",
+                    Err(error) => {
+                        reason = Some(error.as_str());
+                        "source_unavailable"
+                    }
+                }
+            } else {
+                "unlinked"
+            };
+            operands.push(
+                json!({"session":session,"operation_id":id,"source_session":source_session,
+                "status":status,"reason":reason}),
+            );
+        }
+    }
+
+    Ok(json!({"operands":operands}))
 }
 
 fn save_locked_solid(
@@ -885,6 +1395,10 @@ fn inspect(part: &Part) -> Value {
 }
 
 fn replace_file(path: &Path, content: &str) -> Result<(), String> {
+    replace_bytes(path, content.as_bytes())
+}
+
+pub(crate) fn replace_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
     let (temporary, mut file) = loop {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temporary = path.with_extension(format!("{}-{sequence}.tmp", id()));
@@ -899,9 +1413,7 @@ fn replace_file(path: &Path, content: &str) -> Result<(), String> {
         }
     };
 
-    let result = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all());
+    let result = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     let result = result.and_then(|()| fs::rename(&temporary, path));
     if let Err(error) = result {

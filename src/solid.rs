@@ -1,5 +1,6 @@
-use crate::model::{Part, micrometres, mm, valid_name};
+use crate::model::{Part, PartInput, micrometres, mm, valid_name};
 use crate::preview::Mesh;
+use crate::step_import::ImportedStep;
 use crate::surface::{SectionPath, SectionShell, SurfaceShell};
 use manifold_rust::{
     linalg::{Mat3x4, Vec2, Vec3, cross, dot, length, normalize},
@@ -11,8 +12,18 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod bent_tube;
+mod edge_treatment;
+mod mirror;
 mod parameter_geometry;
+mod rod;
+use edge_treatment::EdgeSpan;
+
+use bent_tube::BentRoundTube;
+pub(crate) use mirror::MirrorThreadHand;
+use mirror::MirroredSolid;
 pub(crate) use parameter_geometry::{BoxPlaneDependencies, ParameterGeometry};
+use rod::SteppedRod;
 
 pub(crate) const CYLINDER_SIDES: i32 = 40;
 
@@ -75,6 +86,56 @@ impl SolidInput {
                 Operation::Add { tool, .. } => shape.union(&tool.evaluate(depth)?),
                 Operation::Subtract { tool, .. } => shape.difference(&tool.evaluate(depth)?),
                 Operation::Intersect { tool, .. } => shape.intersection(&tool.evaluate(depth)?),
+                Operation::PlanarTrim {
+                    origin_mm,
+                    normal,
+                    offset_mm,
+                    face_reference,
+                    ..
+                } => {
+                    let origin = match face_reference {
+                        Some(reference) => reference.checked_origin(*origin_mm)?,
+                        None => checked_point(*origin_mm)?,
+                    };
+                    let normal = coaxial_axis(*normal)
+                        .map_err(|_| "Planar trim normal must be finite and nonzero")?;
+                    let offset = mm(micrometres(*offset_mm)?);
+                    shape.trim_by_plane(normal, dot(normal, origin) + offset)
+                }
+                Operation::CornerChamfer {
+                    origin_mm,
+                    inward_normals,
+                    setbacks_mm,
+                    ..
+                } => {
+                    let origin = checked_point(*origin_mm)?;
+                    let [first, second] = inward_normals.map(coaxial_axis);
+                    let first =
+                        first.map_err(|_| "Chamfer requires two finite, nonzero inward normals")?;
+                    let second = second
+                        .map_err(|_| "Chamfer requires two finite, nonzero inward normals")?;
+                    if dot(first, second).abs() > 1e-9 {
+                        return Err("Chamfer inward normals must be perpendicular".into());
+                    }
+
+                    let [first_setback, second_setback] = setbacks_mm.map(micrometres);
+                    let first_setback = mm(first_setback?);
+                    let second_setback = mm(second_setback?);
+                    if first_setback <= 0.0 || second_setback <= 0.0 {
+                        return Err("Chamfer setbacks must be positive".into());
+                    }
+
+                    let weighted = first * (1.0 / first_setback) + second * (1.0 / second_setback);
+                    let magnitude = length(weighted);
+                    let normal = weighted * (1.0 / magnitude);
+                    shape.trim_by_plane(normal, dot(normal, origin) + 1.0 / magnitude)
+                }
+                Operation::EdgeChamfer {
+                    edge, setbacks_mm, ..
+                } => shape.difference(&edge.chamfer(*setbacks_mm)?),
+                Operation::EdgeFillet {
+                    edge, radius_mm, ..
+                } => shape.difference(&edge.fillet(*radius_mm)?),
             };
             check_solid(&shape, &format!("Operation {}", index + 1))?;
         }
@@ -127,12 +188,18 @@ impl SolidInput {
 
         for (index, operation) in self.operations.iter().enumerate() {
             let (tool, id, datum_refs) = match operation {
-                Operation::Add { tool, id } | Operation::Intersect { tool, id } => (tool, id, None),
+                Operation::Add { tool, id } | Operation::Intersect { tool, id } => {
+                    (Some(tool), id.as_ref(), None)
+                }
                 Operation::Subtract {
                     tool,
                     id,
                     datum_refs,
-                } => (tool, id, datum_refs.as_ref()),
+                } => (Some(tool), id.as_ref(), datum_refs.as_ref()),
+                Operation::PlanarTrim { id, .. }
+                | Operation::CornerChamfer { id, .. }
+                | Operation::EdgeChamfer { id, .. }
+                | Operation::EdgeFillet { id, .. } => (None, Some(id), None),
             };
             let default_id = match operation {
                 Operation::Subtract {
@@ -141,7 +208,7 @@ impl SolidInput {
                 } => Some(format!("bore-{}", index + 1)),
                 _ => None,
             };
-            let id = id.as_ref().or(default_id.as_ref());
+            let id = id.or(default_id.as_ref());
             if let Some(id) = id
                 && (!crate::storage::valid_session_id(id) || !feature_ids.insert(id.clone()))
             {
@@ -151,7 +218,7 @@ impl SolidInput {
             }
 
             if let Some(datums) = datum_refs {
-                let Primitive::Cylinder(cylinder) = tool else {
+                let Some(Primitive::Cylinder(cylinder)) = tool else {
                     return Err(
                         "Only vertical cylinder subtractions can bind measurement datums".into(),
                     );
@@ -236,18 +303,91 @@ enum Primitive {
         #[serde(default, skip_serializing_if = "is_zero")]
         radius_mm: f64,
     },
+    OrientedBox {
+        origin_mm: [f64; 3],
+        size_mm: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+        #[serde(default, skip_serializing_if = "is_zero")]
+        radius_mm: f64,
+    },
     Cylinder(CylinderInput),
+    CoaxialProfile {
+        origin_mm: [f64; 3],
+        axis: [f64; 3],
+        sections: Vec<CoaxialSection>,
+    },
+    SteppedRod(SteppedRod),
+    MirroredSolid(MirroredSolid),
+    BentRoundTube(BentRoundTube),
+    ImportedStep(ImportedStep),
+    RoundTube {
+        start_mm: [f64; 3],
+        end_mm: [f64; 3],
+        diameter_mm: f64,
+        wall_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stock: Option<TubeStock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_cut: Option<TubeEndCut>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_cut: Option<TubeEndCut>,
+    },
+    PlanarPanel {
+        loop_mm: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    },
     SurfaceShell(SurfaceShell),
     SectionShell(SectionShell),
     Construction {
         solid: Box<SolidInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fishmouth_allowance_mm: Option<f64>,
     },
     Padded {
         source: Box<Primitive>,
         padding_mm: f64,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TubeStock {
+    reference: String,
+    material_grade: String,
+    condition: String,
+}
+
+impl TubeStock {
+    fn is_complete(&self) -> bool {
+        [&self.reference, &self.material_grade, &self.condition]
+            .iter()
+            .all(|field| !field.trim().is_empty())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TubeEndCut {
+    setback_mm: f64,
+    angle_deg: f64,
+    #[serde(default)]
+    clock_deg: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoaxialSection {
+    pub(crate) id: String,
+    pub(crate) span_mm: [f64; 2],
+    pub(crate) diameter_mm: f64,
+}
+
+pub(crate) struct CoaxialSectionView<'a> {
+    pub(crate) rings: Polygons,
+    pub(crate) sections: &'a [CoaxialSection],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -290,6 +430,56 @@ enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    PlanarTrim {
+        id: String,
+        origin_mm: [f64; 3],
+        normal: [f64; 3],
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_reference: Option<FaceReference>,
+    },
+    CornerChamfer {
+        id: String,
+        origin_mm: [f64; 3],
+        inward_normals: [[f64; 3]; 2],
+        setbacks_mm: [f64; 2],
+    },
+    EdgeChamfer {
+        id: String,
+        edge: EdgeSpan,
+        setbacks_mm: [f64; 2],
+    },
+    EdgeFillet {
+        id: String,
+        edge: EdgeSpan,
+        radius_mm: f64,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FaceReference {
+    host_session: String,
+    datum: String,
+}
+
+impl FaceReference {
+    fn checked_origin(&self, origin: [f64; 3]) -> Result<Vec3, String> {
+        let valid_ids = crate::storage::valid_session_id(&self.host_session)
+            && crate::storage::valid_session_id(&self.datum);
+        let valid_origin = origin
+            .iter()
+            .all(|value| value.is_finite() && value.abs() <= 100_000.0);
+        if !valid_ids || !valid_origin {
+            return Err(
+                "Linked face trim requires valid source IDs and a finite origin within ±100000 mm"
+                    .into(),
+            );
+        }
+        let [x, y, z] = origin;
+        Ok(Vec3::new(x, y, z))
+    }
 }
 
 pub(crate) struct SolidModel {
@@ -326,7 +516,240 @@ pub(crate) struct SurfaceMesh {
     pub(crate) triangles: Vec<[usize; 3]>,
 }
 
+pub(crate) struct StackCylinder {
+    pub(crate) endpoints: [[f64; 3]; 2],
+    pub(crate) diameter_mm: f64,
+}
+
 impl SolidModel {
+    pub(crate) fn stack_cylinder(
+        &self,
+        feature: Option<&str>,
+        bore: bool,
+    ) -> Result<StackCylinder, String> {
+        let tool = match (feature, bore) {
+            (None, false) => Some(&self.input.base),
+            (Some(feature), _) => {
+                self.input
+                    .operations
+                    .iter()
+                    .find_map(|operation| match operation {
+                        Operation::Add { id, tool } if !bore && id.as_deref() == Some(feature) => {
+                            Some(tool)
+                        }
+                        Operation::Subtract { id, tool, .. }
+                            if bore && id.as_deref() == Some(feature) =>
+                        {
+                            Some(tool)
+                        }
+                        _ => None,
+                    })
+            }
+            (None, true) => None,
+        };
+        let Some(Primitive::Cylinder(cylinder)) = tool else {
+            let selection = feature.unwrap_or("base");
+            let operation = if bore { "subtractive" } else { "additive" };
+            return Err(format!(
+                "Feature '{selection}' is not a {operation} cylinder"
+            ));
+        };
+
+        let geometry = cylinder.geometry()?;
+        Ok(StackCylinder {
+            endpoints: [geometry.start, geometry.end].map(|point| [point.x, point.y, point.z]),
+            diameter_mm: geometry.diameter,
+        })
+    }
+
+    pub(crate) fn stack_span(
+        &self,
+        feature: Option<&str>,
+        axis: [f64; 3],
+    ) -> Result<[f64; 2], String> {
+        let tool_shape;
+        let shape = if let Some(feature) = feature {
+            let tool = self
+                .input
+                .operations
+                .iter()
+                .find_map(|operation| match operation {
+                    Operation::Add { id, tool } if id.as_deref() == Some(feature) => Some(tool),
+                    _ => None,
+                });
+            tool_shape = match tool {
+                Some(Primitive::Cylinder(cylinder)) => cylinder.geometry()?.evaluate(),
+                Some(Primitive::PlanarPanel {
+                    loop_mm,
+                    thickness_mm,
+                }) => planar_panel(loop_mm, *thickness_mm)?,
+                _ => {
+                    return Err(format!(
+                        "Span feature '{feature}' must add a cylinder or planar panel"
+                    ));
+                }
+            };
+            &tool_shape
+        } else {
+            &self.shape
+        };
+        let mesh = shape.get_mesh_gl64(-1);
+        let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+        for index in 0..mesh.num_vert() {
+            let point = mesh.get_vert_pos(index);
+            let projection = point
+                .into_iter()
+                .zip(axis)
+                .map(|(coordinate, direction)| coordinate * direction)
+                .sum::<f64>();
+            span[0] = span[0].min(projection);
+            span[1] = span[1].max(projection);
+        }
+        if !span[0].is_finite() || !span[1].is_finite() {
+            return Err("Could not measure the axial span of the solid".into());
+        }
+        Ok(span)
+    }
+
+    pub(crate) fn coaxial_section(&self, feature: &str) -> Result<CoaxialSectionView<'_>, String> {
+        let tool = self
+            .input
+            .operations
+            .iter()
+            .find_map(|operation| match operation {
+                Operation::Subtract { tool, id, .. } if id.as_deref() == Some(feature) => {
+                    Some(tool)
+                }
+                _ => None,
+            });
+        let Some(Primitive::CoaxialProfile {
+            origin_mm,
+            axis,
+            sections,
+        }) = tool
+        else {
+            return Err(format!("No coaxial subtraction with ID '{feature}'"));
+        };
+
+        let origin = checked_point(*origin_mm)?;
+        let axial = coaxial_axis(*axis)?;
+        let [radial, normal] = tube_transverse_axes(axial);
+        let transform = Mat3x4::from_cols(
+            Vec3::new(axial.x, radial.x, normal.x),
+            Vec3::new(axial.y, radial.y, normal.y),
+            Vec3::new(axial.z, radial.z, normal.z),
+            Vec3::new(
+                -dot(axial, origin),
+                -dot(radial, origin),
+                -dot(normal, origin),
+            ),
+        );
+        let rings = self.shape.transform(&transform).slice(0.0).to_polygons();
+        if rings.is_empty() {
+            return Err(format!(
+                "Section through '{feature}' does not intersect the finished solid"
+            ));
+        }
+
+        Ok(CoaxialSectionView { rings, sections })
+    }
+
+    pub(crate) fn tube_local_mesh(&self) -> Result<SurfaceMesh, String> {
+        let Primitive::RoundTube {
+            start_mm, end_mm, ..
+        } = &self.input.base
+        else {
+            return Err("Tube drawings require a straight round-tube base".into());
+        };
+
+        let start = checked_point(*start_mm)?;
+        let axial = normalize(checked_point(*end_mm)? - start);
+        let [transverse, up] = tube_transverse_axes(axial);
+        let mut mesh = self.mesh();
+        for point in &mut mesh.vertices {
+            let offset = Vec3::new(point[0], point[1], point[2]) - start;
+            *point = [axial, transverse, up].map(|axis| dot(offset, axis));
+        }
+
+        Ok(mesh)
+    }
+
+    pub(crate) fn tube_cut_entry(&self) -> Result<Option<serde_json::Value>, String> {
+        if let Primitive::BentRoundTube(tube) = &self.input.base {
+            return Ok(Some(
+                tube.cut_entry(&self.input.name, self.tube_treatments()?)?,
+            ));
+        }
+
+        let Primitive::RoundTube {
+            start_mm,
+            end_mm,
+            diameter_mm,
+            wall_mm,
+            stock,
+            start_cut,
+            end_cut,
+        } = &self.input.base
+        else {
+            return Ok(None);
+        };
+
+        let start = checked_point(*start_mm)?;
+        let end = checked_point(*end_mm)?;
+        let blank_length = length(end - start);
+        let axis = (end - start) / blank_length;
+        let mut lower = f64::INFINITY;
+        let mut upper = f64::NEG_INFINITY;
+        for [x, y, z] in self.mesh().vertices {
+            let along = dot(Vec3::new(x, y, z) - start, axis);
+            lower = lower.min(along);
+            upper = upper.max(along);
+        }
+
+        let treatments = self.tube_treatments()?;
+        let end_treatment = if !treatments.is_empty() {
+            "review_operations"
+        } else if [start_cut, end_cut]
+            .iter()
+            .any(|cut| cut.as_ref().is_some_and(|cut| cut.angle_deg > 0.0))
+        {
+            "mitre"
+        } else {
+            "square"
+        };
+        Ok(Some(serde_json::json!({
+            "name":self.input.name,"stock":stock,"outside_diameter_mm":mm(micrometres(*diameter_mm)?),
+            "nominal_wall_mm":mm(micrometres(*wall_mm)?),"blank_length_mm":round_coordinate(blank_length),
+            "finished_axial_extent_mm":round_coordinate(upper-lower),"end_treatment":end_treatment,
+            "operations":treatments,"start_cut":start_cut,"end_cut":end_cut
+        })))
+    }
+
+    fn tube_treatments(&self) -> Result<Vec<Value>, String> {
+        let operations =
+            serde_json::to_value(&self.input.operations).map_err(|error| error.to_string())?;
+        let treatments = operations
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|operation| {
+                let mut entry = serde_json::json!({"id":operation["id"],"op":operation["op"]});
+                let tool = &operation["tool"];
+                if let Some(allowance) = tool["fishmouth_allowance_mm"].as_f64() {
+                    entry["treatment"] = serde_json::json!("fishmouth");
+                    entry["host_session"] = tool["source_session"].clone();
+                    entry["radial_allowance_mm"] = serde_json::json!(allowance);
+                }
+                if let Some(face) = operation.get("face_reference") {
+                    entry["treatment"] = json!("linked_face_trim");
+                    entry["face_reference"] = face.clone();
+                }
+                entry
+            })
+            .collect();
+        Ok(treatments)
+    }
+
     pub(crate) fn with_parameter_dependencies(
         input: SolidInput,
         parameter_dependencies: Vec<String>,
@@ -360,7 +783,11 @@ impl SolidModel {
     pub(crate) fn inspect(&self) -> Value {
         let [min, max] = self.bounds_mm();
         let size: [f64; 3] = std::array::from_fn(|axis| round_coordinate(max[axis] - min[axis]));
-        json!({"solid":self.input,"solid_count":1,"bounds_mm":{"min":min,"max":max},"size_mm":size,"volume_mm3":round_coordinate(self.shape.volume())})
+        let mut report = json!({"solid":self.input,"solid_count":1,"bounds_mm":{"min":min,"max":max},"size_mm":size,"volume_mm3":round_coordinate(self.shape.volume())});
+        if let Primitive::MirroredSolid(mirror) = &self.input.base {
+            report["mirrored_thread_callouts"] = json!(mirror.rod_thread_callouts(false));
+        }
+        report
     }
 
     pub(crate) fn bounds_mm(&self) -> [[f64; 3]; 2] {
@@ -503,9 +930,16 @@ impl SolidModel {
             .map(|operation| match operation {
                 Operation::Add { tool, .. }
                 | Operation::Subtract { tool, .. }
-                | Operation::Intersect { tool, .. } => tool,
+                | Operation::Intersect { tool, .. } => Some(tool),
+                Operation::PlanarTrim { .. }
+                | Operation::CornerChamfer { .. }
+                | Operation::EdgeChamfer { .. }
+                | Operation::EdgeFillet { .. } => None,
             });
-        for primitive in std::iter::once(&self.input.base).chain(tools) {
+        for primitive in std::iter::once(Some(&self.input.base)).chain(tools) {
+            let Some(primitive) = primitive else {
+                return Ok(Vec::new());
+            };
             let heights = match primitive {
                 Primitive::Box { min_mm, max_mm, .. } => [min_mm[2], max_mm[2]],
                 Primitive::Cylinder(cylinder) => match cylinder.geometry()?.vertical_span() {
@@ -514,6 +948,14 @@ impl SolidModel {
                 },
                 Primitive::Construction { .. }
                 | Primitive::Padded { .. }
+                | Primitive::OrientedBox { .. }
+                | Primitive::CoaxialProfile { .. }
+                | Primitive::ImportedStep(_)
+                | Primitive::SteppedRod(_)
+                | Primitive::MirroredSolid(_)
+                | Primitive::RoundTube { .. }
+                | Primitive::BentRoundTube(_)
+                | Primitive::PlanarPanel { .. }
                 | Primitive::SurfaceShell(_)
                 | Primitive::SectionShell(_) => return Ok(Vec::new()),
             };
@@ -728,18 +1170,94 @@ impl Primitive {
                 };
                 Ok(shape.translate(min))
             }
+            Self::OrientedBox {
+                origin_mm,
+                size_mm,
+                x_axis,
+                y_axis,
+                radius_mm,
+            } => {
+                let origin = checked_point(*origin_mm)?;
+                let x = coaxial_axis(*x_axis)
+                    .map_err(|_| "Oriented box X axis must be finite and nonzero")?;
+                let y = coaxial_axis(*y_axis)
+                    .map_err(|_| "Oriented box Y axis must be finite and nonzero")?;
+                if dot(x, y).abs() > 1e-9 {
+                    return Err("Oriented box X and Y axes must be perpendicular".into());
+                }
+
+                let z = normalize(cross(x, y));
+                let y = cross(z, x);
+                let position = Mat3x4::from_cols(x, y, z, origin);
+                let mut local = Self::Box {
+                    min_mm: [0.0; 3],
+                    max_mm: *size_mm,
+                    radius_mm: *radius_mm,
+                };
+                let shape = local.evaluate(depth)?.transform(&position);
+                let bounds = shape.bounding_box();
+                let outside_workspace = [bounds.min, bounds.max].iter().any(|point| {
+                    [point.x, point.y, point.z]
+                        .into_iter()
+                        .any(|coordinate| coordinate.abs() > crate::model::MAX_MM + 1e-8)
+                });
+                if outside_workspace {
+                    return Err("Oriented box must fit within ±100000 mm".into());
+                }
+                Ok(shape)
+            }
             Self::Cylinder(cylinder) => Ok(cylinder.geometry()?.evaluate()),
+            Self::CoaxialProfile {
+                origin_mm,
+                axis,
+                sections,
+            } => coaxial_profile(*origin_mm, *axis, sections),
+            Self::SteppedRod(rod) => rod.evaluate(),
+            Self::MirroredSolid(mirror) => mirror.evaluate(depth),
+            Self::BentRoundTube(tube) => tube.evaluate(),
+            Self::ImportedStep(imported) => imported.evaluate(),
+            Self::RoundTube {
+                start_mm,
+                end_mm,
+                diameter_mm,
+                wall_mm,
+                stock,
+                start_cut,
+                end_cut,
+            } => {
+                if stock.as_ref().is_some_and(|stock| !stock.is_complete()) {
+                    return Err(
+                        "Tube stock reference, material grade and condition must be nonempty"
+                            .into(),
+                    );
+                }
+                round_tube(
+                    *start_mm,
+                    *end_mm,
+                    *diameter_mm,
+                    *wall_mm,
+                    [start_cut.as_ref(), end_cut.as_ref()],
+                )
+            }
+            Self::PlanarPanel {
+                loop_mm,
+                thickness_mm,
+            } => planar_panel(loop_mm, *thickness_mm),
             Self::SurfaceShell(surface) => surface.evaluate(),
             Self::SectionShell(surface) => surface.evaluate(),
             Self::Construction {
                 solid,
                 source_session,
+                fishmouth_allowance_mm,
             } => {
                 if source_session
                     .as_deref()
                     .is_some_and(|session| !crate::storage::valid_session_id(session))
                 {
                     return Err("Invalid source session for an embedded construction".into());
+                }
+                if let Some(allowance) = fishmouth_allowance_mm {
+                    return fishmouth_envelope(&solid.base, *allowance);
                 }
                 solid.evaluate(depth + 1)
             }
@@ -767,6 +1285,226 @@ impl Primitive {
             }
         }
     }
+}
+
+fn coaxial_profile(
+    origin_mm: [f64; 3],
+    axis: [f64; 3],
+    sections: &[CoaxialSection],
+) -> Result<Manifold, String> {
+    if !(1..=32).contains(&sections.len()) {
+        return Err("Coaxial profiles require 1 to 32 sections".into());
+    }
+
+    let origin = checked_point(origin_mm)?;
+    let direction = coaxial_axis(axis)?;
+    let mut ids = BTreeSet::new();
+    let mut spans = Vec::with_capacity(sections.len());
+    for section in sections {
+        if !crate::storage::valid_session_id(&section.id) || !ids.insert(&section.id) {
+            return Err(format!(
+                "Invalid or duplicate coaxial section ID '{}'",
+                section.id
+            ));
+        }
+        let start = micrometres(section.span_mm[0])?;
+        let end = micrometres(section.span_mm[1])?;
+        let diameter = micrometres(section.diameter_mm)?;
+        if start >= end || diameter <= 0 {
+            return Err(format!(
+                "Coaxial section '{}' needs an ascending span and positive diameter",
+                section.id
+            ));
+        }
+        spans.push((start, end, diameter));
+    }
+
+    spans.sort_unstable();
+    let mut covered_end = spans[0].0;
+    let mut profile = Manifold::empty();
+    for (start, end, diameter) in spans {
+        if start > covered_end {
+            return Err("Coaxial profile sections cannot have gaps".into());
+        }
+        covered_end = covered_end.max(end);
+        let start = origin + direction * mm(start);
+        let end = origin + direction * mm(end);
+        checked_point([start.x, start.y, start.z])?;
+        checked_point([end.x, end.y, end.z])?;
+        let section = CylinderGeometry {
+            start,
+            end,
+            diameter: mm(diameter),
+        };
+        profile = profile.union(&section.evaluate());
+    }
+
+    Ok(profile)
+}
+
+fn coaxial_axis(axis: [f64; 3]) -> Result<Vec3, String> {
+    let length = axis[0].hypot(axis[1]).hypot(axis[2]);
+    if !length.is_finite() || length <= 1e-12 {
+        return Err("Coaxial profile axis must be finite and nonzero".into());
+    }
+    Ok(Vec3::new(
+        axis[0] / length,
+        axis[1] / length,
+        axis[2] / length,
+    ))
+}
+
+fn fishmouth_envelope(base: &Primitive, allowance_mm: f64) -> Result<Manifold, String> {
+    if allowance_mm < 0.0 {
+        return Err("Fishmouth radial allowance must be nonnegative".into());
+    }
+
+    let allowance = mm(micrometres(allowance_mm)?);
+    let mut cylinder = match base {
+        Primitive::Cylinder(input) => input.geometry()?,
+        Primitive::RoundTube {
+            start_mm,
+            end_mm,
+            diameter_mm,
+            ..
+        } => CylinderGeometry {
+            start: checked_point(*start_mm)?,
+            end: checked_point(*end_mm)?,
+            diameter: mm(micrometres(*diameter_mm)?),
+        },
+        _ => return Err("Fishmouth host requires a cylinder or straight round-tube base".into()),
+    };
+    if cylinder.start == cylinder.end || cylinder.diameter <= 0.0 {
+        return Err("Fishmouth host needs distinct endpoints and a positive diameter".into());
+    }
+
+    cylinder.diameter += 2.0 * allowance;
+    Ok(cylinder.evaluate())
+}
+
+fn round_tube(
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    diameter_mm: f64,
+    wall_mm: f64,
+    cuts: [Option<&TubeEndCut>; 2],
+) -> Result<Manifold, String> {
+    let start = checked_point(start_mm)?;
+    let end = checked_point(end_mm)?;
+    let diameter = mm(micrometres(diameter_mm)?);
+    let wall = mm(micrometres(wall_mm)?);
+    if start == end || wall <= 0.0 || wall * 2.0 >= diameter {
+        return Err(
+            "Round tube needs distinct endpoints and a wall between zero and half its diameter"
+                .into(),
+        );
+    }
+
+    let axis = normalize(end - start);
+    let outer = CylinderGeometry {
+        start,
+        end,
+        diameter,
+    };
+    let bore = CylinderGeometry {
+        start: start - axis,
+        end: end + axis,
+        diameter: diameter - 2.0 * wall,
+    };
+    let [transverse, up] = tube_transverse_axes(axis);
+    let mut planes = Vec::new();
+    let mut consumed = 0.0;
+    for (cut, at, inward) in [(cuts[0], start, axis), (cuts[1], end, axis * -1.0)] {
+        let Some(cut) = cut else { continue };
+        if !(0.0..90.0).contains(&cut.angle_deg)
+            || !cut.clock_deg.is_finite()
+            || !cut.setback_mm.is_finite()
+        {
+            return Err("Tube end cut requires a finite setback and clocking, and an angle from 0 to less than 90 degrees".into());
+        }
+        let angle = cut.angle_deg.to_radians();
+        let reach = diameter / 2.0 * angle.tan();
+        if cut.setback_mm < reach {
+            return Err(
+                "Tube end cut needs enough setback to fit its full plane inside the blank".into(),
+            );
+        }
+
+        consumed += cut.setback_mm + reach;
+        let (sin, cos) = cut.clock_deg.rem_euclid(360.0).to_radians().sin_cos();
+        let radial = transverse * cos + up * sin;
+        let normal = inward * angle.cos() + radial * angle.sin();
+        let offset = dot(normal, at + inward * cut.setback_mm);
+        planes.push((normal, offset));
+    }
+    if consumed >= length(end - start) {
+        return Err("Tube end cuts leave no full cross-section between the cut planes".into());
+    }
+
+    let mut tube = outer.evaluate().difference(&bore.evaluate());
+    for (normal, offset) in planes {
+        tube = tube.trim_by_plane(normal, offset);
+    }
+    Ok(tube)
+}
+
+fn tube_transverse_axes(axial: Vec3) -> [Vec3; 2] {
+    let reference = if axial.z.abs() < 0.99 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let transverse = normalize(cross(reference, axial));
+    [transverse, cross(axial, transverse)]
+}
+
+fn planar_panel(loop_mm: &[[f64; 3]], thickness_mm: f64) -> Result<Manifold, String> {
+    if !(3..=24).contains(&loop_mm.len()) {
+        return Err("Planar panel needs 3 to 24 loop points, with closure implied".into());
+    }
+
+    let points = loop_mm
+        .iter()
+        .copied()
+        .map(checked_point)
+        .collect::<Result<Vec<_>, _>>()?;
+    let origin = points[0];
+    if origin == points[1] {
+        return Err("Planar panel needs distinct consecutive points".into());
+    }
+
+    let x = normalize(points[1] - origin);
+    let normal = points[2..]
+        .iter()
+        .map(|point| cross(x, *point - origin))
+        .find(|candidate| length(*candidate) > 1e-9)
+        .map(normalize)
+        .ok_or("Planar panel loop is collinear")?;
+    let y = cross(normal, x);
+    let mut profile_mm = Vec::with_capacity(points.len());
+    for point in points {
+        let offset = point - origin;
+        if dot(offset, normal).abs() > 0.001 {
+            return Err("Planar panel loop must be coplanar within 0.001 mm".into());
+        }
+        profile_mm.push([x, y].map(|axis| (dot(offset, axis) * 1000.0).round() / 1000.0));
+    }
+
+    let profile = Part::new(PartInput {
+        name: "Planar panel".into(),
+        profile_mm,
+        height_mm: thickness_mm,
+        through_holes: Vec::new(),
+        components: Vec::new(),
+    })?;
+    let ring = profile
+        .profile()
+        .iter()
+        .map(|&[x, y]| Vec2::new(mm(x), mm(y)))
+        .collect();
+    let thickness = mm(profile.height());
+    let position = Mat3x4::from_cols(x, y, normal, origin - normal * (thickness / 2.0));
+    Ok(Manifold::extrude(&vec![ring], thickness, 0, 0.0, Vec2::new(1.0, 1.0)).transform(&position))
 }
 
 impl CylinderInput {
@@ -848,7 +1586,7 @@ fn rounded_box_outline(size: [f64; 3], radius: f64) -> Vec<Vec2> {
     ring
 }
 
-fn intersection_volume(a: &Manifold, b: &Manifold) -> Result<f64, String> {
+pub(crate) fn intersection_volume(a: &Manifold, b: &Manifold) -> Result<f64, String> {
     let shape = a.intersection(b);
     if shape.status() != Error::NoError {
         return Err(format!("Interference check failed: {:?}", shape.status()));

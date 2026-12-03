@@ -78,6 +78,21 @@ pub(crate) fn boolean_operand<'a>(
     Ok(tool)
 }
 
+pub(crate) fn embedded_operands(recipe: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    recipe["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|operation| {
+            let id = operation["id"].as_str()?;
+            let mut tool = &operation["tool"];
+            while tool["shape"] == "padded" {
+                tool = &tool["source"];
+            }
+            (tool["shape"] == "construction").then_some((id, tool))
+        })
+}
+
 fn item_index(items: &[Value], id: &str) -> Result<usize, String> {
     items
         .iter()
@@ -148,7 +163,7 @@ fn trace_fields(
     record: &mut impl FnMut(&str, &Value, &Value),
 ) -> Result<(), String> {
     match value {
-        Value::Object(fields) if fields.contains_key("param") || fields.contains_key("expr") => {
+        Value::Object(fields) if crate::parameters::is_recipe_reference(fields) => {
             let (resolved, dependencies) = parameters.resolve_with_names(value)?;
             if dependencies.contains(name) {
                 record(path, value, &resolved);

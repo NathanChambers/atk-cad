@@ -154,6 +154,23 @@ impl JointInput {
 }
 
 impl CollisionBody {
+    pub(crate) fn geometry(&self) -> (&str, &str, &Manifold) {
+        (&self.item, &self.name, &self.shape)
+    }
+
+    pub(crate) fn section(&self, transform: &Mat3x4) -> Result<(&str, &str, Polygons), String> {
+        let local = self.shape.transform(transform);
+        let status = local.status();
+        if status != Error::NoError {
+            return Err(format!(
+                "Could not section '{}' ({}): {status:?}",
+                self.item, self.name
+            ));
+        }
+
+        Ok((&self.item, &self.name, local.slice(0.0).to_polygons()))
+    }
+
     pub(crate) fn solid(
         item: &str,
         name: &str,

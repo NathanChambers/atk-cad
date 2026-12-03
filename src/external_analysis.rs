@@ -23,10 +23,17 @@ pub(crate) fn snapshot(project: &Path, session: &str) -> Result<Value, String> {
                 item["id"]
             ));
         }
-        placements.push(json!({
+        let mut placement = json!({
             "id": item["id"], "session": item["session"], "label": item["label"],
             "transform": item["transform"], "parameter_overrides": item["parameter_overrides"]
-        }));
+        });
+        if let Some(axis) = item.get("datum_axis") {
+            placement["datum_axis"] = axis.clone();
+        }
+        if let Some(parameters) = item.get("datum_parameters") {
+            placement["datum_parameters"] = parameters.clone();
+        }
+        placements.push(placement);
     }
     if library::read_revision(project, session) != revision {
         return Err("Assembly changed while taking an analysis snapshot".into());

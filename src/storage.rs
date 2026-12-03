@@ -329,6 +329,18 @@ pub(crate) fn load_parametric_recipe(path: &Path) -> Result<Option<Value>, Strin
     Ok(None)
 }
 
+pub(crate) fn load_saved_solid_recipe(path: &Path) -> Result<Option<Value>, String> {
+    let input = read_document(path)?;
+    match parse_document(&input)? {
+        SavedDocument::Solid(document)
+            if matches!(document.version, SOLID_VERSION | PARAMETRIC_SOLID_VERSION) =>
+        {
+            Ok(Some(document.solid))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn load_asset_document(project: &Path, session: &str) -> Result<AssetDocument, String> {
     let directory = session_dir(project, session)?;
     load_asset_document_from(&directory)

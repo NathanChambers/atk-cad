@@ -1,8 +1,308 @@
 use crate::model::{Part, Point, mm};
+use crate::solid::{SolidModel, SurfaceMesh};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 type SheetPoint = [f64; 2];
+
+pub(crate) fn export_coaxial_section(
+    solid: &SolidModel,
+    feature: &str,
+    spec_notes: &[String],
+) -> Result<String, String> {
+    let section = solid.coaxial_section(feature)?;
+    let mut lower = [f64::INFINITY, 0.0_f64];
+    let mut upper = [f64::NEG_INFINITY, 0.0_f64];
+    for point in section.rings.iter().flatten() {
+        lower[0] = lower[0].min(point.x);
+        lower[1] = lower[1].min(point.y);
+        upper[0] = upper[0].max(point.x);
+        upper[1] = upper[1].max(point.y);
+    }
+    let scale = standard_scale((250.0 / (upper[0] - lower[0])).min(69.0 / (upper[1] - lower[1])));
+    let project = |x, y| {
+        [
+            148.5 + (x - (lower[0] + upper[0]) / 2.0) * scale,
+            71.0 - (y - (lower[1] + upper[1]) / 2.0) * scale,
+        ]
+    };
+
+    let mut sheet = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="297mm" height="210mm" viewBox="0 0 297 210">
+<style>text{font-family:Arial,sans-serif;fill:#111;font-size:3.2px}.title{font-size:5px;font-weight:bold}.fine{stroke:#555;stroke-width:.2}.axis{stroke:#555;stroke-width:.2;stroke-dasharray:4 1 1 1}</style>
+<defs><pattern id="hatch" width="2" height="2" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V2" stroke="#777" stroke-width=".35"/></pattern></defs>
+<rect width="297" height="210" fill="white"/>
+<rect x="8" y="8" width="281" height="194" fill="none" class="fine"/>
+"##,
+    );
+    label(
+        &mut sheet,
+        [15.0, 20.0],
+        "start",
+        "title",
+        &escape_text(&solid.input.name),
+    );
+    let caption = format!("Axial section · {feature} · {scale} mm on sheet per mm");
+    label(
+        &mut sheet,
+        [15.0, 28.0],
+        "start",
+        "",
+        &escape_text(&caption),
+    );
+
+    sheet.push_str("<path fill=\"url(#hatch)\" fill-rule=\"evenodd\" stroke=\"#111\" stroke-width=\"0.35\" d=\"");
+    for ring in &section.rings {
+        for (index, point) in ring.iter().enumerate() {
+            let [x, y] = project(point.x, point.y);
+            let command = if index == 0 { 'M' } else { 'L' };
+            let _ = write!(sheet, "{command}{x:.4} {y:.4}");
+        }
+        sheet.push('Z');
+    }
+    sheet.push_str("\"/>\n");
+    let [_, axis_y] = project(0.0, 0.0);
+    line(&mut sheet, "axis", [15.0, axis_y], [282.0, axis_y]);
+
+    label(
+        &mut sheet,
+        [15.0, 115.0],
+        "start",
+        "title",
+        "Nominal cutter dimensions",
+    );
+    label(
+        &mut sheet,
+        [15.0, 121.0],
+        "start",
+        "",
+        "Axial positions in mm from the feature origin. Cutter spans can extend past the finished faces.",
+    );
+    for (index, stage) in section.sections.iter().enumerate() {
+        let x = 15.0 + (index / 16) as f64 * 136.0;
+        let y = 130.0 + (index % 16) as f64 * 4.3;
+        let [start, end] = stage.span_mm;
+        let dimensions = format!("Ø{:.3}   [{start:.3}, {end:.3}]", stage.diameter_mm);
+        let id = if stage.id.len() > 32 {
+            format!("{}…", &stage.id[..31])
+        } else {
+            stage.id.clone()
+        };
+        label(&mut sheet, [x, y], "start", "", &escape_text(&id));
+        label(&mut sheet, [x + 67.0, y], "start", "", &dimensions);
+    }
+
+    if !spec_notes.is_empty() {
+        let cutter_rows = section.sections.len().min(16);
+        let heading_y = 133.0 + cutter_rows as f64 * 4.3;
+        let notes = drawing_note_lines(spec_notes);
+        let first_y = heading_y + 6.0;
+        if first_y + notes.len().saturating_sub(1) as f64 * 4.3 > 198.0 {
+            return Err("The part specification does not fit this A4 section. Export the section without notes and use part_report for the full specification.".into());
+        }
+        label(
+            &mut sheet,
+            [15.0, heading_y],
+            "start",
+            "title",
+            "Authored part specification",
+        );
+        for (index, note) in notes.iter().enumerate() {
+            let y = first_y + index as f64 * 4.3;
+            label(&mut sheet, [15.0, y], "start", "", &escape_text(note));
+        }
+    }
+
+    sheet.push_str("</svg>\n");
+    Ok(sheet)
+}
+
+fn drawing_note_lines(notes: &[String]) -> Vec<String> {
+    const LINE_LENGTH: usize = 84;
+    let mut lines = Vec::new();
+    for note in notes {
+        let mut line = String::new();
+        let mut length = 0;
+        for word in note.split_whitespace() {
+            let width = word.chars().count();
+            if length > 0 && length + 1 + width > LINE_LENGTH {
+                lines.push(std::mem::take(&mut line));
+                length = 0;
+            }
+            if length > 0 {
+                line.push(' ');
+                length += 1;
+            }
+            for character in word.chars().filter(|character| {
+                matches!(*character, '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+            }) {
+                if length == LINE_LENGTH {
+                    lines.push(std::mem::take(&mut line));
+                    length = 0;
+                }
+                line.push(character);
+                length += 1;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+pub(crate) fn export_tube(solid: &SolidModel) -> Result<String, String> {
+    let mesh = solid.tube_local_mesh()?;
+    let report = solid.tube_cut_entry()?.ok_or("Expected a straight tube")?;
+    let mut sheet = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="297mm" height="210mm" viewBox="0 0 297 210">
+<style>text{font-family:Arial,sans-serif;fill:#111;font-size:3.5px}.title{font-size:6px;font-weight:bold}.fine{stroke:#777;stroke-width:.25}.profile{fill:#414c58;stroke:#414c58;stroke-width:.05}</style>
+<rect width="297" height="210" fill="white"/>
+<rect x="8" y="8" width="281" height="194" fill="none" class="fine"/>
+"#,
+    );
+    label(
+        &mut sheet,
+        [15.0, 20.0],
+        "start",
+        "title",
+        &escape_text(&solid.input.name),
+    );
+    label(
+        &mut sheet,
+        [15.0, 28.0],
+        "start",
+        "",
+        "Straight tube piece · millimetres",
+    );
+    let mut lower = [f64::INFINITY; 3];
+    let mut upper = [f64::NEG_INFINITY; 3];
+    for point in &mesh.vertices {
+        for axis in 0..3 {
+            lower[axis] = lower[axis].min(point[axis]);
+            upper[axis] = upper[axis].max(point[axis]);
+        }
+    }
+
+    let axial_scale = standard_scale(
+        (230.0 / (upper[0] - lower[0])).min(39.0 / (upper[1] - lower[1]).max(upper[2] - lower[2])),
+    );
+    let end_scale = standard_scale(38.0 / (upper[1] - lower[1]).max(upper[2] - lower[2]));
+    for (axes, center, scale, caption) in [
+        ([0, 2], [135.0, 60.0], axial_scale, "Elevation"),
+        ([0, 1], [135.0, 111.0], axial_scale, "Plan"),
+        ([1, 2], [259.0, 167.0], end_scale, "Axial projection"),
+    ] {
+        let midpoint = axes.map(|axis| (lower[axis] + upper[axis]) / 2.0);
+        tube_projection(&mut sheet, &mesh, axes, midpoint, center, scale);
+        let caption = format!("{caption} · {scale} mm on sheet per mm");
+        label(
+            &mut sheet,
+            [center[0], center[1] + 23.0],
+            "middle",
+            "",
+            &caption,
+        );
+    }
+
+    let number = |key| report[key].as_f64().unwrap_or_default();
+    let stock = &report["stock"];
+    let stock_description = if stock.is_null() {
+        "Stock specification pending".to_owned()
+    } else {
+        ["reference", "material_grade", "condition"]
+            .map(|key| stock[key].as_str().unwrap_or_default())
+            .join(" / ")
+    };
+    let dimensions = format!(
+        "Stock OD {:.3} mm · nominal wall {:.3} mm",
+        number("outside_diameter_mm"),
+        number("nominal_wall_mm")
+    );
+    let lengths = format!(
+        "Nominal blank {:.3} mm · modeled axial extent {:.3} mm",
+        number("blank_length_mm"),
+        number("finished_axial_extent_mm")
+    );
+    let end_note = |name, key| {
+        let cut: &serde_json::Value = &report[key];
+        if cut.is_null() {
+            return format!("{name} · square blank face");
+        }
+        let angle = cut["angle_deg"].as_f64().unwrap_or_default();
+        let clock = cut["clock_deg"].as_f64().unwrap_or_default();
+        let setback = cut["setback_mm"].as_f64().unwrap_or_default();
+        format!("{name} · {angle}° from square · clock {clock}° · setback {setback} mm")
+    };
+    let fishmouth = report["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|operation| operation["treatment"] == "fishmouth");
+    let operations = if let Some(cut) = fishmouth {
+        format!(
+            "Fishmouth · host {} · radial allowance {} mm",
+            cut["host_session"].as_str().unwrap_or_default(),
+            cut["radial_allowance_mm"]
+        )
+    } else if report["end_treatment"] == "review_operations" {
+        "Additional Boolean operations apply. See the source recipe.".to_owned()
+    } else {
+        String::new()
+    };
+    for (index, text) in [
+        stock_description,
+        dimensions,
+        lengths,
+        end_note("Start", "start_cut"),
+        end_note("End", "end_cut"),
+        operations,
+    ]
+    .iter()
+    .enumerate()
+    {
+        label(
+            &mut sheet,
+            [15.0, 149.0 + index as f64 * 9.0],
+            "start",
+            "",
+            &escape_text(text),
+        );
+    }
+    sheet.push_str("</svg>\n");
+    Ok(sheet)
+}
+
+fn tube_projection(
+    sheet: &mut String,
+    mesh: &SurfaceMesh,
+    axes: [usize; 2],
+    midpoint: SheetPoint,
+    [x, y]: SheetPoint,
+    scale: f64,
+) {
+    let _ = write!(sheet, "<path class=\"profile\" d=\"");
+    for triangle in &mesh.triangles {
+        let [[ax, ay], [bx, by], [cx, cy]] = triangle.map(|index| {
+            let [horizontal, vertical] = axes.map(|axis| mesh.vertices[index][axis]);
+            [
+                x + (horizontal - midpoint[0]) * scale,
+                y - (vertical - midpoint[1]) * scale,
+            ]
+        });
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if area > 1e-9 {
+            let _ = write!(sheet, "M{ax:.4} {ay:.4}L{bx:.4} {by:.4} {cx:.4} {cy:.4}Z");
+        }
+    }
+    sheet.push_str("\"/>\n");
+}
+
+pub(crate) fn escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 pub(crate) fn export(part: &Part) -> String {
     let mut sheet = String::from(
@@ -195,7 +495,7 @@ text{font-family:Arial,sans-serif;fill:#111;font-size:3px}
     sheet
 }
 
-fn standard_scale(limit: f64) -> f64 {
+pub(crate) fn standard_scale(limit: f64) -> f64 {
     let mut multiplier = 0.000001;
     loop {
         for divisor in [1.0, 2.0, 5.0] {

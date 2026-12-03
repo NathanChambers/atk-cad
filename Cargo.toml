@@ -12,6 +12,7 @@ manifold-rust = "0.19.6"
 png = "0.17.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10.9"
 
 [[bin]]
 name = "atk-cad-cli"

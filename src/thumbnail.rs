@@ -5,8 +5,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 const WIDTH: usize = 208;
 const HEIGHT: usize = 156;
 const SAMPLES: usize = 2;
-const FRAME_WIDTH: usize = WIDTH * SAMPLES;
-const FRAME_HEIGHT: usize = HEIGHT * SAMPLES;
+pub(crate) const REVIEW_SIZE: [usize; 2] = [1040, 780];
 const PALETTE: [[u8; 3]; 5] = [
     [163, 186, 210],
     [121, 155, 187],
@@ -21,9 +20,35 @@ struct Pixel {
 }
 
 pub(crate) fn render(meshes: &[Mesh]) -> Result<Vec<u8>, String> {
+    let meshes = meshes.iter().map(|mesh| (mesh, true)).collect::<Vec<_>>();
+    render_image(&meshes, [WIDTH, HEIGHT], false)
+}
+
+pub(crate) fn render_review(
+    meshes: &[(Mesh, bool)],
+    assembly_frame: bool,
+) -> Result<Vec<u8>, String> {
+    let meshes = meshes
+        .iter()
+        .map(|(mesh, visible)| (mesh, *visible))
+        .collect::<Vec<_>>();
+    render_image(&meshes, REVIEW_SIZE, assembly_frame)
+}
+
+fn render_image(
+    meshes: &[(&Mesh, bool)],
+    dimensions: [usize; 2],
+    assembly_frame: bool,
+) -> Result<Vec<u8>, String> {
+    let frame = dimensions.map(|size| size * SAMPLES);
+    let [frame_width, frame_height] = frame;
     let view = meshes
         .iter()
-        .map(|mesh| {
+        .map(|(mesh, visible)| {
+            if !visible && !assembly_frame {
+                return Vec::new();
+            }
+
             mesh.vertices
                 .iter()
                 .copied()
@@ -48,17 +73,21 @@ pub(crate) fn render(meshes: &[Mesh]) -> Result<Vec<u8>, String> {
     }
 
     let size = [upper[0] - lower[0], upper[1] - lower[1]];
-    let scale = ((FRAME_WIDTH as f64 * 0.86) / size[0]).min((FRAME_HEIGHT as f64 * 0.86) / size[1]);
+    let scale = ((frame_width as f64 * 0.86) / size[0]).min((frame_height as f64 * 0.86) / size[1]);
     let midpoint = [(lower[0] + upper[0]) / 2.0, (lower[1] + upper[1]) / 2.0];
-    let center = [FRAME_WIDTH as f64 / 2.0, FRAME_HEIGHT as f64 / 2.0];
+    let center = [frame_width as f64 / 2.0, frame_height as f64 / 2.0];
 
-    let mut pixels: Vec<_> = (0..FRAME_WIDTH * FRAME_HEIGHT)
+    let mut pixels: Vec<_> = (0..frame_width * frame_height)
         .map(|_| Pixel {
             depth: f64::NEG_INFINITY,
             color: [0; 3],
         })
         .collect();
-    for (index, (mesh, vertices)) in meshes.iter().zip(view).enumerate() {
+    for (index, ((mesh, visible), vertices)) in meshes.iter().zip(view).enumerate() {
+        if !visible {
+            continue;
+        }
+
         for (triangle_index, triangle) in mesh.triangles.iter().enumerate() {
             let points = triangle.map(|vertex| vertices[vertex]);
             let positions = points.map(|[x, y, depth]| {
@@ -73,11 +102,11 @@ pub(crate) fn render(meshes: &[Mesh]) -> Result<Vec<u8>, String> {
                 .is_some_and(|count| triangle_index >= count);
             let color = PALETTE[(index + usize::from(secondary)) % PALETTE.len()];
             let color = shade(color, points);
-            raster_triangle(&mut pixels, positions, color);
+            raster_triangle(&mut pixels, frame, positions, color);
         }
     }
 
-    encode_image(&pixels)
+    encode_image(&pixels, dimensions)
 }
 
 fn project([x, y, z]: [f64; 3]) -> [f64; 3] {
@@ -103,16 +132,21 @@ fn shade(color: [u8; 3], [a, b, c]: [[f64; 3]; 3]) -> [u8; 3] {
     color.map(|channel| (f64::from(channel) * brightness).round() as u8)
 }
 
-fn raster_triangle(pixels: &mut [Pixel], [a, b, c]: [[f64; 3]; 3], color: [u8; 3]) {
+fn raster_triangle(
+    pixels: &mut [Pixel],
+    [frame_width, frame_height]: [usize; 2],
+    [a, b, c]: [[f64; 3]; 3],
+    color: [u8; 3],
+) {
     let area = edge(a, b, c[0], c[1]);
     if area == 0.0 {
         return;
     }
 
     let left = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
-    let right = (a[0].max(b[0]).max(c[0]).ceil() as usize).min(FRAME_WIDTH);
+    let right = (a[0].max(b[0]).max(c[0]).ceil() as usize).min(frame_width);
     let top = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
-    let bottom = (a[1].max(b[1]).max(c[1]).ceil() as usize).min(FRAME_HEIGHT);
+    let bottom = (a[1].max(b[1]).max(c[1]).ceil() as usize).min(frame_height);
     for y in top..bottom {
         for x in left..right {
             let [sample_x, sample_y] = [x as f64 + 0.5, y as f64 + 0.5];
@@ -124,7 +158,7 @@ fn raster_triangle(pixels: &mut [Pixel], [a, b, c]: [[f64; 3]; 3], color: [u8; 3
             }
 
             let depth = u * a[2] + v * b[2] + w * c[2];
-            let pixel = &mut pixels[y * FRAME_WIDTH + x];
+            let pixel = &mut pixels[y * frame_width + x];
             if depth > pixel.depth {
                 pixel.depth = depth;
                 pixel.color = color;
@@ -137,15 +171,16 @@ fn edge([ax, ay, _]: [f64; 3], [bx, by, _]: [f64; 3], x: f64, y: f64) -> f64 {
     (bx - ax) * (y - ay) - (by - ay) * (x - ax)
 }
 
-fn encode_image(pixels: &[Pixel]) -> Result<Vec<u8>, String> {
-    let mut rgba = Vec::with_capacity(WIDTH * HEIGHT * 4);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
+fn encode_image(pixels: &[Pixel], [width, height]: [usize; 2]) -> Result<Vec<u8>, String> {
+    let frame_width = width * SAMPLES;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
             let mut sum = [0u16; 3];
             let mut covered = 0u16;
             for dy in 0..SAMPLES {
                 for dx in 0..SAMPLES {
-                    let pixel = &pixels[(y * SAMPLES + dy) * FRAME_WIDTH + x * SAMPLES + dx];
+                    let pixel = &pixels[(y * SAMPLES + dy) * frame_width + x * SAMPLES + dx];
                     if pixel.depth.is_finite() {
                         covered += 1;
                         for (channel, value) in sum.iter_mut().zip(pixel.color) {
@@ -162,7 +197,7 @@ fn encode_image(pixels: &[Pixel]) -> Result<Vec<u8>, String> {
     }
 
     let mut png = Vec::new();
-    let mut encoder = Encoder::new(&mut png, WIDTH as u32, HEIGHT as u32);
+    let mut encoder = Encoder::new(&mut png, width as u32, height as u32);
     encoder.set_color(ColorType::Rgba);
     encoder.set_depth(BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|error| error.to_string())?;

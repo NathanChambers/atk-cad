@@ -1,6 +1,7 @@
 import { ModelView } from './model.js';
-import { AnalysisPreview } from './analysis.js';
+import { DatumInspector } from './datums.js';
 import { AssemblyInteraction } from './interact.js';
+import { KinematicsReview } from './kinematics.js';
 import { annotationDepthToleranceMm, dimensionGraphics, MeasurementOverlay, valueLabel } from './measure.js';
 import { ProjectBrowser } from './project-browser.js';
 
@@ -27,6 +28,9 @@ const canvas = document.querySelector('#model');
 const assemblyToggle = document.querySelector('#assembly-toggle');
 const assemblyPanel = document.querySelector('#assembly-panel');
 const assemblyList = document.querySelector('#assembly-items');
+const assemblyFilter = document.querySelector('#assembly-filter');
+const assemblyFilterStatus = document.querySelector('#assembly-filter-status');
+const collapseAssembly = document.querySelector('#collapse-assembly');
 const displayGroupsPanel = document.querySelector('#display-groups');
 const displayGroupList = document.querySelector('#display-group-list');
 const displayGroupForm = document.querySelector('#display-group-form');
@@ -34,13 +38,33 @@ const displayGroupName = document.querySelector('#display-group-name');
 const saveDisplayGroup = document.querySelector('#save-display-group');
 const showAllParts = document.querySelector('#show-all-parts');
 const framePart = document.querySelector('#frame-part');
+const isolateSelection = document.querySelector('#isolate-assembly-selection');
+const isolateIcon = isolateSelection.querySelector('img');
+const isolationStatus = document.querySelector('#isolation-status');
+const ghostSurroundings = document.querySelector('#ghost-assembly-surroundings');
+const sectionButton = document.querySelector('#section-assembly');
+const sectionControls = document.querySelector('#section-controls');
+const sectionPlane = document.querySelector('#section-plane');
+const sectionOffset = document.querySelector('#section-offset');
+const sectionOffsetValue = document.querySelector('#section-offset-value');
+const sectionFlip = document.querySelector('#section-flip');
+const assemblySelection = document.querySelector('#assembly-selection');
+const assemblyPlacementDetails = document.querySelector('#assembly-placement-details');
+const selectionBreadcrumb = document.querySelector('#selection-breadcrumb');
+const copyReview = document.querySelector('#copy-review-context');
+const reviewLink = document.querySelector('#review-context-link');
+const reviewStatus = document.querySelector('#review-context-status');
 const partOrigin = document.querySelector('#part-origin');
+const partDatumBindings = document.querySelector('#part-datum-bindings');
 const openSourcePart = document.querySelector('#open-source-part');
 
 let workspaces = [];
 const initialLocation = new URL(location.href);
 let selected = initialLocation.searchParams.get('session');
 let pendingPlacement = initialLocation.searchParams.get('item');
+let pendingReview = initialLocation.searchParams.get('review');
+let pendingDatum = initialLocation.searchParams.get('datum');
+let savedRevision = null;
 let shown = null;
 let loaded = null;
 let loadedStamp = null;
@@ -60,35 +84,64 @@ let interaction = null;
 let modelError = null;
 let viewRevision = 0;
 let isAssembly = false;
-let analysis = null;
 let assemblyItems = [];
 let assemblyRows = new Map();
 const hiddenItems = new Set();
+let isolatedView = null;
+let ghostRoots = [];
+let sectionAnchor = null;
+let sectionDatums = {};
+let sectionDatumContexts = {};
 let visibilityKey = null;
 let displayGroups = [];
 let displayGroupButtons = [];
 const expandedItems = new Set();
-let selectedItem = null;
+let selectedItems = [];
 const projectBrowser = new ProjectBrowser(workspacePicker, selectWorkspace);
+const kinematics = new KinematicsReview(() => !modelError && model, () => {
+    interaction?.close();
+    measurement?.setMode(null);
+    datumInspector.close();
+    closeParameters();
+    if (matchMedia('(max-width: 740px)').matches) showAssemblyPanel(false);
+});
+const datumInspector = new DatumInspector(
+    () => !modelError && model?.overlayProjection(),
+    () => {
+        kinematics.close();
+        interaction?.close();
+        measurement?.clear();
+        closeParameters();
+        if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
+    },
+    (name, placement) => {
+        const url = new URL('/', location.href);
+        url.searchParams.set('session', shown);
+        if (placement) url.searchParams.set('item', placement);
+        url.searchParams.set('datum', name);
+        return url;
+    }
+);
 
 try {
     model = new ModelView(canvas, () => markView(model.perspective ? 'perspective' : null), selectItem, () => {
         paintParameterDimensions();
+        datumInspector.paint();
+        kinematics.paint();
         if (interaction?.active) interaction.paint();
     });
     measurement = new MeasurementOverlay(model);
     model.measurement = measurement;
+    model.datumInspector = datumInspector;
     interaction = new AssemblyInteraction(model, active => {
         if (active) {
-            analysis?.clear();
+            kinematics.close();
             closeParameters();
+            datumInspector.close();
+            clearReviewPresentation();
         }
         applyAssemblyPresentation();
     });
-    analysis = new AnalysisPreview(model, () => {
-        interaction.close();
-        closeParameters();
-    }, updateMeasurement);
     model.interaction = interaction;
 } catch (error) {
     modelError = error.message;
@@ -100,6 +153,7 @@ canvas.addEventListener('webglcontextlost', event => {
     interaction?.setTarget(null);
     enableCamera(false);
     paintParameterDimensions();
+    datumInspector.paint();
     updateMeasurement();
     updateAssemblyControls();
     showStatus(modelError);
@@ -112,6 +166,12 @@ document.addEventListener('keydown', event => {
         openWorkspacePicker();
     }
     if (event.key !== 'Escape') return;
+
+    if (datumInspector.open) {
+        event.preventDefault();
+        datumInspector.close();
+        return;
+    }
 
     if (interaction?.active) {
         event.preventDefault();
@@ -133,9 +193,17 @@ for (const button of views) {
 }
 fit.addEventListener('click', () => model.fit());
 assemblyToggle.addEventListener('click', () => showAssemblyPanel(assemblyPanel.hidden));
+assemblyFilter.addEventListener('input', updateAssemblyControls);
+collapseAssembly.addEventListener('click', () => {
+    expandedItems.clear();
+    updateAssemblyControls();
+});
 showAllParts.addEventListener('click', () => {
-    hiddenItems.clear();
-    saveAssemblyVisibility();
+    if (isolatedView) isolatedView.hidden.clear();
+    else {
+        hiddenItems.clear();
+        saveAssemblyVisibility();
+    }
     applyAssemblyPresentation();
 });
 displayGroupForm.addEventListener('submit', event => {
@@ -158,10 +226,45 @@ displayGroupForm.addEventListener('submit', event => {
 });
 displayGroupName.addEventListener('input', () => displayGroupName.setCustomValidity(''));
 framePart.addEventListener('click', () => {
-    if (!modelError) model.framePart(selectedItem);
+    if (!modelError) {
+        revealPlacements(selectedItems, true);
+        model.focusRegion(selectedItems);
+    }
 });
+copyReview.addEventListener('click', copyReviewContext);
+isolateSelection.addEventListener('click', () => {
+    if (isolatedView) restoreIsolatedView();
+    else isolateSelectedPlacement();
+});
+ghostSurroundings.addEventListener('click', () => {
+    if (ghostRoots.length) ghostRoots = [];
+    else {
+        ghostRoots = selectedItems;
+    }
+    applyAssemblyPresentation();
+});
+sectionButton.addEventListener('click', () => {
+    if (sectionAnchor) sectionAnchor = null;
+    else {
+        const bounds = model.savedPlacementBounds(selectedItems);
+        sectionAnchor = { placement: primaryPlacement(), origin: bounds?.center ?? model.bounds.center };
+        const extent = Math.ceil(model.bounds.extent);
+        sectionOffset.min = String(-extent);
+        sectionOffset.max = String(extent);
+        sectionOffset.value = '0';
+        sectionFlip.checked = false;
+    }
+    updateSectionPlane();
+    updateAssemblyControls();
+});
+sectionPlane.addEventListener('change', updateSectionPlane);
+sectionOffset.addEventListener('input', updateSectionPlane);
+sectionFlip.addEventListener('change', updateSectionPlane);
 drawingPopover.addEventListener('beforetoggle', event => {
-    if (event.newState === 'open') closeParameters();
+    if (event.newState === 'open') {
+        closeParameters();
+        datumInspector.close();
+    }
     setSheet(event.newState === 'open' ? drawingSvg : null);
 });
 parametersOpen.addEventListener('click', () => {
@@ -170,6 +273,7 @@ parametersOpen.addEventListener('click', () => {
         return;
     }
     interaction?.close();
+    datumInspector.close();
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
     parametersPopover.showPopover();
 });
@@ -181,12 +285,17 @@ parametersPopover.addEventListener('beforetoggle', event => {
 });
 parameterShowAll.addEventListener('click', () => selectParameter(null));
 for (const button of document.querySelectorAll('#measure-mode-inspect, #measure-mode-distance')) {
-    button.addEventListener('click', closeParameters);
+    button.addEventListener('click', () => {
+        kinematics.close();
+        closeParameters();
+        datumInspector.close();
+    });
 }
 
 function openWorkspacePicker() {
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
     closeParameters();
+    datumInspector.close();
     interaction?.close();
     void projectBrowser.open(selected);
 }
@@ -197,8 +306,13 @@ function selectWorkspace(id, item = null) {
     url.searchParams.set('session', id);
     if (item) url.searchParams.set('item', item);
     else url.searchParams.delete('item');
+    url.searchParams.delete('review');
+    url.searchParams.delete('datum');
     history.replaceState(null, '', url);
 
+    pendingReview = null;
+    pendingDatum = null;
+    reviewStatus.textContent = '';
     pendingPlacement = item;
     if (selected === id && shown === id) {
         if (item) focusPlacement(item);
@@ -212,22 +326,220 @@ function selectWorkspace(id, item = null) {
     void refresh();
 }
 
-function focusPlacement(id) {
-    const placement = assemblyRows.get(id);
-    if (!placement) return;
+function focusPlacement(id, persistVisibility = true) {
+    if (!assemblyRows.has(id)) return;
 
-    const alreadySelected = selectedItem === id;
-    let revealed = false;
-    for (const partId of placement.partIds) {
-        if (hiddenItems.delete(partId)) revealed = true;
-    }
+    if (!inIsolatedBranch(id)) restoreIsolatedView();
+
+    assemblyFilter.value = '';
+    revealPlacements([id], persistVisibility);
     showAssemblyPanel(true);
     selectItem(id);
-    if (revealed) {
-        saveAssemblyVisibility();
-        if (alreadySelected) applyAssemblyPresentation();
-    }
     if (!modelError) model?.framePart(id);
+}
+
+function revealPlacements(selection, persistVisibility) {
+    const visibility = isolatedView?.hidden ?? hiddenItems;
+    let revealed = false;
+    for (const id of selection) {
+        for (const partId of assemblyRows.get(id)?.partIds ?? []) {
+            if (visibility.delete(partId)) revealed = true;
+        }
+    }
+    if (revealed) {
+        if (persistVisibility && !isolatedView) saveAssemblyVisibility();
+        applyAssemblyPresentation();
+    }
+}
+
+function isolateSelectedPlacement() {
+    if (modelError || interaction?.active || !selectedItems.some(hasPlacementGeometry)) return;
+
+    isolatedView = {
+        roots: selectedItems.filter(hasPlacementGeometry),
+        camera: model.reviewCamera(),
+        hidden: new Set(),
+        ghostRoots,
+        sectionAnchor,
+        sectionPlane: sectionPlane.value,
+        sectionOffset: sectionOffset.value,
+        sectionFlip: sectionFlip.checked,
+    };
+    ghostRoots = [];
+    for (const id of isolatedView.roots) expandedItems.add(id);
+    applyAssemblyPresentation();
+    model.focusRegion(isolatedView.roots);
+}
+
+function restoreIsolatedView() {
+    const previous = isolatedView;
+    if (!previous) return;
+
+    isolatedView = null;
+    if (!interaction?.active) {
+        ghostRoots = previous.ghostRoots.filter(hasPlacementGeometry);
+        sectionAnchor = previous.sectionAnchor;
+        if (Array.from(sectionPlane.options).some(option => option.value === previous.sectionPlane)) {
+            sectionPlane.value = previous.sectionPlane;
+        }
+        sectionOffset.value = previous.sectionOffset;
+        sectionFlip.checked = previous.sectionFlip;
+    }
+    updateSectionPlane();
+    setSelection(previous.roots.filter(hasPlacementGeometry));
+    if (modelError) return;
+
+    model.restoreReviewCamera(previous.camera);
+    markView(model.perspective ? 'perspective' : null);
+}
+
+function clearReviewPresentation() {
+    ghostRoots = [];
+    sectionAnchor = null;
+    updateSectionPlane();
+    applyAssemblyPresentation();
+}
+
+function setSectionDatums(datums = {}, contexts = {}) {
+    sectionDatums = datums;
+    sectionDatumContexts = contexts;
+    const previous = sectionPlane.value;
+    sectionPlane.querySelector('optgroup')?.remove();
+    const axes = Object.entries(datums).filter(([, datum]) => datum.kind === 'axis');
+    if (!axes.length) return;
+
+    const choices = document.createElement('optgroup');
+    choices.label = 'Planes along datum axes';
+    for (const [name] of axes) choices.append(new Option('Along ' + name, 'datum:' + name));
+    sectionPlane.append(choices);
+    if (Array.from(sectionPlane.options).some(option => option.value === previous)) sectionPlane.value = previous;
+}
+
+function updateSectionPlane() {
+    if (modelError || !model) return;
+    if (!sectionAnchor) {
+        if (model.section) model.setSection(null);
+        return;
+    }
+
+    const choice = sectionPlane.value;
+    const datum = sectionDatums[choice.slice(6)];
+    const isDatum = choice.startsWith('datum:') && datum?.kind === 'axis';
+    let origin = isDatum ? datum.origin_mm : sectionAnchor.origin;
+    let normal = isDatum ? datum.basis[1] : ['x', 'y', 'z'].map(axis => Number(choice === axis));
+    if (isDatum && assemblyRows.get(sectionAnchor.placement)?.item.datum_axis === choice.slice(6)) {
+        const frame = sectionDatumContexts[sectionAnchor.placement];
+        if (frame) {
+            const rotate = point => point.map((_, axis) =>
+                frame.axes.reduce((sum, vector, index) => sum + point[index] * vector[axis], 0));
+            origin = rotate(origin).map((value, axis) => value + frame.translation_mm[axis]);
+            normal = rotate(normal);
+        }
+    }
+    const offset = Number(sectionOffset.value);
+    origin = origin.map((value, axis) => value + normal[axis] * offset);
+    if (sectionFlip.checked) normal = normal.map(value => -value);
+
+    sectionOffsetValue.value = offset + ' mm';
+    model.setSection({ origin, normal });
+}
+
+function inIsolatedBranch(id) {
+    return !isolatedView || isolatedView.roots.some(root => id === root || id.startsWith(root + '/'));
+}
+
+function presentationHiddenItems() {
+    if (!isolatedView) return hiddenItems;
+
+    const outside = assemblyItems.filter(item => !inIsolatedBranch(item.id)).map(item => item.id);
+    return new Set([...outside, ...isolatedView.hidden]);
+}
+
+async function copyReviewContext() {
+    const selection = selectedItems;
+    const placements = selection.filter(hasPlacementGeometry);
+    const placement = placements.at(-1);
+    const bounds = model.savedPlacementBounds(placements);
+    if (!bounds || !shown || !savedRevision) return;
+
+    const context = {
+        version: 1,
+        assembly: shown,
+        revision: savedRevision,
+        placement,
+        ...(placements.length > 1 ? { placements } : {}),
+        bounds_mm: { min: bounds.min, max: bounds.max },
+        camera: model.reviewCamera(),
+    };
+    const url = new URL('/', location.href);
+    url.searchParams.set('session', shown);
+    url.searchParams.set('item', placement);
+    const encoded = JSON.stringify(context);
+    url.searchParams.set('review', encoded);
+    const link = url.toString();
+    if (encoded.length > 4096) {
+        reviewStatus.textContent = 'Select fewer placements to copy a review link.';
+        return;
+    }
+    try {
+        await navigator.clipboard.writeText(link);
+        if (selectedItems !== selection || shown !== context.assembly) return;
+        reviewLink.hidden = true;
+        reviewStatus.textContent = 'Review link copied.';
+    } catch {
+        if (selectedItems !== selection || shown !== context.assembly) return;
+        reviewLink.value = link;
+        reviewLink.hidden = false;
+        reviewLink.select();
+        reviewStatus.textContent = 'Copy the selected review link.';
+    }
+}
+
+function openReviewContext(encoded, placement) {
+    const context = readReviewContext(encoded);
+    if (!context || context.assembly !== shown || context.placement !== placement) {
+        reviewStatus.textContent = 'This review context could not be opened.';
+        return;
+    }
+    const placements = context.placements ?? [placement];
+    if (!placements.every(hasPlacementGeometry)) {
+        reviewStatus.textContent = 'A placement in the review link is unavailable in this assembly.';
+        return;
+    }
+    revealPlacements(placements, false);
+    setSelection(placements);
+    if (context.revision !== savedRevision) {
+        reviewStatus.textContent = 'The assembly changed since this review link was copied. Showing its current region.';
+        if (!modelError) model.focusRegion(placements);
+        return;
+    }
+    if (modelError) return;
+
+    model.restoreReviewCamera(context.camera);
+    markView(model.perspective ? 'perspective' : null);
+}
+
+function readReviewContext(encoded) {
+    if (encoded.length > 4096) return null;
+    try {
+        const context = JSON.parse(encoded);
+        const { camera, bounds_mm: bounds } = context;
+        const vector = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+        const validRevision = typeof context.revision === 'string' && /^[0-9a-f]{16}$/.test(context.revision);
+        const validBounds = vector(bounds?.min) && vector(bounds?.max) && bounds.min.every((value, axis) => value <= bounds.max[axis]);
+        const validPitch = Number.isFinite(camera?.pitch) && Math.abs(camera.pitch) <= Math.PI / 2;
+        const validScale = Number.isFinite(camera?.scale_mm) && camera.scale_mm > 0;
+        const validCamera = vector(camera?.target_mm) && Number.isFinite(camera.yaw) && typeof camera.perspective === 'boolean';
+        const placements = context.placements;
+        const validPlacements = placements === undefined || (Array.isArray(placements)
+            && placements.at(-1) === context.placement
+            && placements.every(id => typeof id === 'string' && id.length > 0)
+            && new Set(placements).size === placements.length);
+        if (context.version === 1 && validRevision && validBounds && validPitch && validScale && validCamera && validPlacements) return context;
+    } catch {
+        return null;
+    }
+    return null;
 }
 
 function updateWorkspaces(ids, initial) {
@@ -253,7 +565,12 @@ function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
     const key = items && projectKey ? 'atk-cad:visibility:' + projectKey + ':' + shown : null;
     if (changedWorkspace) {
         expandedItems.clear();
-        selectedItem = null;
+        assemblyFilter.value = '';
+        assemblyPlacementDetails.open = false;
+        selectedItems = [];
+        isolatedView = null;
+        ghostRoots = [];
+        sectionAnchor = null;
     }
     if (visibilityKey !== key || changedWorkspace) {
         restoreAssemblyVisibility(key);
@@ -273,7 +590,15 @@ function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
     assemblyRows = new Map();
     const rootItems = tree ?? assemblyItems;
     assemblyList.replaceChildren(...rootItems.map(item => createAssemblyRow(item, 0)));
-    if (!assemblyRows.has(selectedItem)) selectedItem = null;
+    const names = new Map();
+    for (const { item } of assemblyRows.values()) names.set(item.label, (names.get(item.label) ?? 0) + 1);
+    for (const { item, placementKey } of assemblyRows.values()) placementKey.hidden = names.get(item.label) < 2;
+    selectedItems = selectedItems.filter(id => assemblyRows.has(id));
+    if (isolatedView) {
+        isolatedView.roots = isolatedView.roots.filter(hasPlacementGeometry);
+        if (!isolatedView.roots.length) isolatedView = null;
+    }
+    ghostRoots = ghostRoots.filter(hasPlacementGeometry);
     for (const id of expandedItems) {
         if (!assemblyRows.get(id)?.disclosure) expandedItems.delete(id);
     }
@@ -286,31 +611,46 @@ function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
 function createAssemblyRow(item, depth) {
     const row = document.createElement('li');
     row.dataset.assemblyId = item.id;
-    row.style.setProperty('--assembly-indent', Math.min(depth, 6) * 12 + 'px');
+    const line = document.createElement('div');
+    line.className = 'assembly-line';
+    line.dataset.nested = String(depth > 0);
+    line.style.setProperty('--assembly-indent', Math.min(depth, 7) * 10 + 'px');
     const label = document.createElement('button');
     label.type = 'button';
     label.className = 'assembly-label';
-    label.textContent = item.label;
-    label.addEventListener('click', () => selectItem(item.id));
+    label.setAttribute('aria-label', item.label);
+    label.setAttribute('aria-description', item.id);
+    label.title = item.label + ' · ' + item.id;
+    label.addEventListener('click', event => selectItem(item.id, event.ctrlKey || event.metaKey));
+    const name = document.createElement('span');
+    name.className = 'assembly-name';
+    name.textContent = item.label;
+    const placementKey = document.createElement('span');
+    placementKey.className = 'assembly-placement-key';
+    placementKey.textContent = item.id.split('/').at(-1);
+    placementKey.hidden = true;
+    label.append(name, placementKey);
 
     const partIds = assemblyItems.filter(part => part.mesh && (part.id === item.id || part.id.startsWith(item.id + '/'))).map(part => part.id);
     const visibility = document.createElement('button');
     visibility.type = 'button';
-    visibility.className = 'icon-control';
+    visibility.className = 'icon-control assembly-visibility';
     visibility.disabled = !partIds.length;
     const visibilityIcon = document.createElement('img');
-    visibilityIcon.width = 20;
-    visibilityIcon.height = 20;
+    visibilityIcon.width = 15;
+    visibilityIcon.height = 15;
     visibilityIcon.alt = '';
     visibilityIcon.draggable = false;
     visibility.append(visibilityIcon);
     visibility.addEventListener('click', () => {
-        if (partIds.every(id => hiddenItems.has(id))) {
-            for (const id of partIds) hiddenItems.delete(id);
+        const scopedIds = partIds.filter(inIsolatedBranch);
+        const hidden = isolatedView?.hidden ?? hiddenItems;
+        if (scopedIds.every(id => hidden.has(id))) {
+            for (const id of scopedIds) hidden.delete(id);
         } else {
-            for (const id of partIds) hiddenItems.add(id);
+            for (const id of scopedIds) hidden.add(id);
         }
-        saveAssemblyVisibility();
+        if (!isolatedView) saveAssemblyVisibility();
         applyAssemblyPresentation();
     });
 
@@ -329,41 +669,73 @@ function createAssemblyRow(item, depth) {
         children.className = 'assembly-children';
         disclosure.setAttribute('aria-controls', children.id);
         children.replaceChildren(...item.children.map(child => createAssemblyRow(child, depth + 1)));
-        row.append(disclosure);
+        line.append(disclosure);
+    } else {
+        const marker = document.createElement('span');
+        marker.className = 'assembly-leaf-marker';
+        marker.setAttribute('aria-hidden', 'true');
+        line.append(marker);
     }
 
-    row.append(label, visibility);
-    if (children) row.append(children);
+    line.append(label);
+    if (children) {
+        const count = document.createElement('span');
+        count.className = 'assembly-child-count';
+        count.textContent = item.children.length;
+        count.title = item.children.length + ' direct placements';
+        line.append(count);
+    }
+    line.append(visibility);
+    row.append(line);
     if (item.error) {
         const notice = document.createElement('span');
         notice.className = 'assembly-error';
         notice.textContent = item.error;
         row.append(notice);
     }
+    if (children) row.append(children);
 
-    assemblyRows.set(item.id, { item, label, visibility, visibilityIcon, partIds, disclosure, children });
+    assemblyRows.set(item.id, { row, item, label, placementKey, visibility, visibilityIcon, partIds, disclosure, children });
     return row;
 }
 
-function selectItem(id) {
+function primaryPlacement() {
+    return selectedItems.at(-1) ?? null;
+}
+
+function hasPlacementGeometry(id) {
+    return Boolean(assemblyRows.get(id)?.partIds.length);
+}
+
+function selectItem(id, extend = false) {
     if (interaction?.active) return;
     if (id !== null && !assemblyRows.has(id)) return;
-    if (id !== null) {
+    if (extend) {
+        if (id === null) return;
+        const selection = selectedItems.includes(id)
+            ? selectedItems.filter(item => item !== id)
+            : [...selectedItems, id];
+        setSelection(selection);
+    } else {
+        setSelection(id === null ? [] : [id]);
+    }
+}
+
+function setSelection(selection) {
+    for (const id of selection) {
         for (let separator = id.lastIndexOf('/'); separator !== -1; separator = id.lastIndexOf('/', separator - 1)) {
             expandedItems.add(id.slice(0, separator));
         }
     }
-    if (selectedItem === id) {
-        updateAssemblyControls();
-        return;
-    }
 
-    selectedItem = id;
+    selectedItems = selection;
+    reviewLink.hidden = true;
+    reviewStatus.textContent = '';
     applyAssemblyPresentation();
 }
 
 function applyAssemblyPresentation() {
-    if (!modelError) model?.setPresentation(hiddenItems, interaction?.active ? null : selectedItem);
+    if (!modelError) model?.setPresentation(presentationHiddenItems(), interaction?.active ? [] : selectedItems, ghostRoots);
     updateParameterOverlay();
     updateAssemblyControls();
     updateMeasurement();
@@ -454,7 +826,7 @@ function updateDisplayGroups() {
 function updateMeasurement() {
     if (!measurement) return;
 
-    const available = Boolean(shown) && !modelError && !interaction?.active && !analysis?.active;
+    const available = Boolean(shown) && !modelError && !interaction?.active;
     measurement.setAvailable(available);
     if (!available) {
         measurement.setTarget(null, 'Open a part to measure its features.');
@@ -466,8 +838,9 @@ function updateMeasurement() {
         return;
     }
 
-    const leaf = assemblyItems.find(item => item.id === selectedItem && item.mesh);
-    if (!leaf || hiddenItems.has(leaf.id)) {
+    const primary = primaryPlacement();
+    const leaf = assemblyItems.find(item => item.id === primary && item.mesh);
+    if (!leaf || presentationHiddenItems().has(leaf.id) || model.isGhosted(leaf.id)) {
         measurement.setTarget(null, 'Select a visible assembly part to measure its features.');
         return;
     }
@@ -477,11 +850,16 @@ function updateMeasurement() {
 
 function updateAssemblyControls() {
     const selectionDisabled = Boolean(interaction?.active);
-    const selected = selectionDisabled ? null : assemblyRows.get(selectedItem);
-    for (const { item, label, visibility, visibilityIcon, partIds, disclosure, children } of assemblyRows.values()) {
-        const hidden = partIds.every(id => hiddenItems.has(id));
-        label.disabled = selectionDisabled;
-        label.setAttribute('aria-pressed', String(item === selected?.item));
+    const selected = selectionDisabled ? null : assemblyRows.get(primaryPlacement());
+    const presentationHidden = presentationHiddenItems();
+    const filter = filteredPlacements();
+    for (const { row, item, label, visibility, visibilityIcon, partIds, disclosure, children } of assemblyRows.values()) {
+        const available = partIds.some(inIsolatedBranch);
+        const hidden = partIds.every(id => presentationHidden.has(id));
+        row.hidden = Boolean((isolatedView && !available) || (filter && !filter.visible.has(item.id)));
+        label.disabled = selectionDisabled || !inIsolatedBranch(item.id);
+        visibility.disabled = !available;
+        label.setAttribute('aria-pressed', String(!selectionDisabled && selectedItems.includes(item.id)));
         label.dataset.hidden = String(hidden);
         const action = hidden ? 'Show' : 'Hide';
         const description = partIds.length ? action + ' ' + item.label : item.label + ' unavailable';
@@ -489,26 +867,106 @@ function updateAssemblyControls() {
         visibility.title = description;
         visibility.setAttribute('aria-label', description);
         if (disclosure) {
-            const expanded = expandedItems.has(item.id);
+            const forcedOpen = Boolean(filter?.ancestors.has(item.id));
+            const expanded = forcedOpen || expandedItems.has(item.id);
             const description = (expanded ? 'Collapse ' : 'Expand ') + item.label;
             disclosure.textContent = expanded ? '▾' : '▸';
             disclosure.title = description;
             disclosure.setAttribute('aria-expanded', String(expanded));
             disclosure.setAttribute('aria-label', description);
+            disclosure.disabled = forcedOpen;
             children.hidden = !expanded;
         }
     }
 
-    showAllParts.disabled = hiddenItems.size === 0;
+    collapseAssembly.disabled = Boolean(filter) || !expandedItems.size;
+    assemblyFilterStatus.hidden = !filter;
+    const filterSummary = filter
+        ? (filter.count ? filter.count + (filter.count === 1 ? ' match' : ' matches') : 'No matching placements')
+        : '';
+    if (assemblyFilterStatus.textContent !== filterSummary) assemblyFilterStatus.textContent = filterSummary;
+    showAllParts.disabled = !(isolatedView?.hidden ?? hiddenItems).size;
+    showAllParts.textContent = isolatedView ? 'Show isolated parts' : 'Show all';
+    displayGroupsPanel.hidden = Boolean(isolatedView);
     updateDisplayGroups();
-    framePart.disabled = !selected?.partIds.length || Boolean(modelError);
+    framePart.disabled = selectionDisabled || !selectedItems.some(hasPlacementGeometry) || Boolean(modelError);
+    copyReview.disabled = framePart.disabled || !savedRevision;
     const item = selected?.item;
+    assemblySelection.hidden = !item && !isolatedView && !ghostRoots.length && !sectionAnchor;
+    isolateSelection.disabled = !isolatedView && framePart.disabled;
+    const isolateLabel = isolatedView ? 'Restore view' : 'Isolate';
+    const isolateIconPath = isolatedView ? '/icons/assembly-restore.svg' : '/icons/assembly-isolate.svg';
+    isolateSelection.setAttribute('aria-label', isolateLabel);
+    isolateSelection.title = isolateLabel;
+    if (isolateIcon.getAttribute('src') !== isolateIconPath) isolateIcon.src = isolateIconPath;
+    isolateSelection.setAttribute('aria-pressed', String(Boolean(isolatedView)));
+    ghostSurroundings.disabled = Boolean(isolatedView) || (!ghostRoots.length && framePart.disabled);
+    ghostSurroundings.setAttribute('aria-pressed', String(ghostRoots.length > 0));
+    sectionButton.disabled = !sectionAnchor && framePart.disabled;
+    sectionButton.setAttribute('aria-pressed', String(Boolean(sectionAnchor)));
+    sectionControls.hidden = !sectionAnchor;
+    isolationStatus.hidden = !isolatedView;
+    const isolatedLabels = isolatedView?.roots.map(id => assemblyRows.get(id).item.label);
+    isolationStatus.textContent = isolatedLabels ? 'Isolated: ' + isolatedLabels.join(' · ') : '';
+    const selectionCount = selectedItems.length;
+    selectionBreadcrumb.textContent = selectionCount > 1 && item
+        ? selectionCount + ' selected · ' + item.id
+        : item?.id ?? '';
+    selectionBreadcrumb.title = selectionCount > 1 ? selectedItems.join('\n') : item?.label ?? '';
+    datumInspector.setPlacement(item?.id ?? null);
+    assemblyPlacementDetails.hidden = !item;
     partOrigin.textContent = item ? 'Origin (' + item.origin_mm.join(', ') + ') mm' : '';
+    updateDatumBindings(item);
     openSourcePart.hidden = !item || Boolean(item.error);
     if (item && !item.error) {
         openSourcePart.textContent = item.children ? 'Open assembly' : 'Open part';
         openSourcePart.href = '?session=' + encodeURIComponent(item.session);
     }
+}
+
+function filteredPlacements() {
+    const query = assemblyFilter.value.trim().toLowerCase();
+    if (!query) return null;
+
+    const terms = query.split(/\s+/);
+    const visible = new Set();
+    const ancestors = new Set();
+    let count = 0;
+    for (const { item, partIds } of assemblyRows.values()) {
+        if (isolatedView && !partIds.some(inIsolatedBranch)) continue;
+        const text = (item.label + ' ' + item.id + ' ' + item.session).toLowerCase();
+        if (!terms.every(term => text.includes(term))) continue;
+
+        count += 1;
+        visible.add(item.id);
+        for (let separator = item.id.lastIndexOf('/'); separator !== -1; separator = item.id.lastIndexOf('/', separator - 1)) {
+            const parent = item.id.slice(0, separator);
+            visible.add(parent);
+            ancestors.add(parent);
+        }
+    }
+
+    return { visible, ancestors, count };
+}
+
+function updateDatumBindings(item) {
+    const rows = [];
+    if (item?.datum_axis) rows.push(['Datum axis', item.datum_axis]);
+    for (const [parameter, axis] of Object.entries(item?.datum_parameters ?? {})) {
+        const value = item.parameter_overrides?.[parameter];
+        const description = value === undefined ? axis : axis + ' · ' + value + ' mm';
+        rows.push([parameter, description]);
+    }
+
+    const content = rows.flatMap(([label, value]) => {
+        const term = document.createElement('dt');
+        term.textContent = label;
+        const description = document.createElement('dd');
+        description.textContent = value;
+        return [term, description];
+    });
+    partDatumBindings.replaceChildren(...content);
+    partDatumBindings.hidden = !rows.length;
 }
 
 function setView(view) {
@@ -596,6 +1054,7 @@ function updateParameterOverlay() {
     const dimensions = new Map();
     let mappedParts = 0;
     if (parameterOverlayOpen) {
+        const presentationHidden = presentationHiddenItems();
         const parts = isAssembly ? assemblyItems.filter(item => item.mesh) : [{
             id: null,
             parameter_dependencies: standaloneDependencies,
@@ -603,7 +1062,7 @@ function updateParameterOverlay() {
         }];
         const matches = name => selectedParameter === null || name === selectedParameter;
         for (const part of parts) {
-            if (hiddenItems.has(part.id)) continue;
+            if (presentationHidden.has(part.id)) continue;
 
             const matching = (part.parameter_geometry ?? []).filter(entry => matches(entry.name));
             if (matching.length || (part.parameter_dependencies ?? []).some(matches)) driven.add(part.id);
@@ -712,8 +1171,8 @@ function parameterFormula(definition, nested = false) {
 }
 
 function clearPart(message) {
-    analysis?.setTarget(null);
     shown = null;
+    savedRevision = null;
     interaction?.setTarget(null);
     loaded = null;
     loadedStamp = null;
@@ -726,10 +1185,16 @@ function clearPart(message) {
     drawingOpen.disabled = true;
     drawingOpen.hidden = false;
     setParameters([]);
+    datumInspector.setData({});
+    setSectionDatums();
     setAssemblyItems(null, true);
+    kinematics.setSource(null, null, []);
     if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
 
-    if (!modelError) model?.setMesh(null);
+    if (!modelError) {
+        updateSectionPlane();
+        model?.setMesh(null);
+    }
     enableCamera(false);
     updateMeasurement();
     showStatus(message);
@@ -775,42 +1240,56 @@ async function refresh() {
         }
 
         loadedModel = modelData;
-        analysis?.setTarget(null);
         interaction?.setTarget(null);
         if (changedWorkspace && drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
         if (changedWorkspace) closeParameters();
 
         shown = selected;
+        savedRevision = part.revision ?? null;
         viewRevision += 1;
         partInfo.textContent = part.name + ' · ' + part.size_mm.join(' × ') + ' mm';
         partInfo.title = partInfo.textContent;
         standaloneDependencies = part.mesh ? (part.parameter_dependencies ?? []) : [];
         standaloneParameterGeometry = part.mesh ? (part.parameter_geometry ?? []) : [];
         setAssemblyItems(part.assembly_items, changedWorkspace, part.assembly_tree, part.project_key);
+        const datumPlacements = new Map([...assemblyRows].map(([id, row]) => [id, row.item]));
+        for (const item of assemblyItems) datumPlacements.set(item.id, item);
+        datumInspector.setData(part, datumPlacements);
+        datumInspector.setPlacement(primaryPlacement());
+        setSectionDatums(part.datums, part.datum_contexts);
 
         if (!modelError) {
+            updateSectionPlane();
             if (changedWorkspace) {
                 setView('iso');
                 model.fit();
             }
 
             if (part.assembly_items) {
-                model.setMeshes(assemblyItems, !changedWorkspace, hiddenItems, selectedItem);
+                model.setMeshes(assemblyItems, !changedWorkspace, presentationHiddenItems(), selectedItems, ghostRoots);
             } else {
                 model.setMesh(part.mesh, !changedWorkspace);
             }
         }
+        kinematics.setSource(part.assembly_items ? shown : null, savedRevision, assemblyItems);
 
-        if (pendingPlacement) {
-            focusPlacement(pendingPlacement);
+        if (pendingPlacement || pendingReview !== null) {
+            if (pendingPlacement) focusPlacement(pendingPlacement, pendingReview === null);
+            if (pendingReview !== null) openReviewContext(pendingReview, pendingPlacement);
             pendingPlacement = null;
+            pendingReview = null;
+        }
+        if (pendingDatum !== null) {
+            if (!datumInspector.openReference(pendingDatum)) {
+                showStatus('The datum in the review link is unavailable in this session.');
+            }
+            pendingDatum = null;
         }
         if (!modelError && part.joints?.length) {
             const labels = new Map([...assemblyRows].map(([id, row]) => [id, row.item.label]));
             interaction?.setTarget(shown, part.joints, part.pose, labels, part.revision);
         }
 
-        if (!modelError && part.assembly_items) analysis?.setTarget(shown, part.revision, part.assembly_items);
         drawingSvg = part.drawing_svg;
         drawingTitle.textContent = part.name + ' · Engineering drawing';
         drawingOpen.disabled = !drawingSvg;

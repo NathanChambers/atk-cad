@@ -1,4 +1,6 @@
-use serde::Deserialize;
+use crate::datum::{self, DatumDefinition, ResolvedDatum};
+use crate::model::round_mm_to_model_grid;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -6,12 +8,17 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const PARAMETERS_VERSION: u32 = 1;
+const NODE_PREFIX: &str = "node__";
+const NODE_AXES: [&str; 3] = ["x", "y", "z"];
 
 #[derive(Default)]
 pub(crate) struct Parameters {
     definitions: Map<String, Value>,
     values: BTreeMap<String, f64>,
     dependencies: BTreeMap<String, BTreeSet<String>>,
+    tube_stock: BTreeMap<String, TubeStockDefinition>,
+    datum_definitions: BTreeMap<String, DatumDefinition>,
+    datums: BTreeMap<String, ResolvedDatum>,
 }
 
 #[derive(Deserialize)]
@@ -19,6 +26,19 @@ pub(crate) struct Parameters {
 struct ParameterDocument {
     version: u32,
     parameters: Value,
+    #[serde(default)]
+    tube_stock: BTreeMap<String, TubeStockDefinition>,
+    #[serde(default)]
+    datums: BTreeMap<String, DatumDefinition>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TubeStockDefinition {
+    material_grade: String,
+    condition: String,
+    diameter_mm: f64,
+    wall_mm: f64,
 }
 
 enum Scalar<'a> {
@@ -41,7 +61,11 @@ pub(crate) fn document_path(project: &Path) -> PathBuf {
 pub(crate) fn contains_expressions(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(contains_expressions),
-        Value::Object(fields) => is_expression(fields) || fields.values().any(contains_expressions),
+        Value::Object(fields) => {
+            is_recipe_reference(fields)
+                || fields.contains_key("stock_ref")
+                || fields.values().any(contains_expressions)
+        }
         _ => false,
     }
 }
@@ -64,7 +88,9 @@ impl Parameters {
             ));
         }
 
-        Self::new(document.parameters)
+        Self::new(document.parameters)?
+            .with_tube_stock(document.tube_stock)?
+            .with_datums(document.datums)
     }
 
     pub(crate) fn new(definitions: Value) -> Result<Self, String> {
@@ -94,7 +120,84 @@ impl Parameters {
             definitions,
             values,
             dependencies,
+            tube_stock: BTreeMap::new(),
+            datum_definitions: BTreeMap::new(),
+            datums: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn with_tube_stock(
+        mut self,
+        stock: BTreeMap<String, TubeStockDefinition>,
+    ) -> Result<Self, String> {
+        for (reference, definition) in &stock {
+            if !crate::storage::valid_session_id(reference) {
+                return Err(format!("Invalid tube stock reference '{reference}'"));
+            }
+            if definition.material_grade.trim().is_empty() || definition.condition.trim().is_empty()
+            {
+                return Err(format!(
+                    "Tube stock '{reference}' requires a material grade and condition"
+                ));
+            }
+            let diameter = crate::model::micrometres(definition.diameter_mm)?;
+            let wall = crate::model::micrometres(definition.wall_mm)?;
+            if wall <= 0 || wall * 2 >= diameter {
+                return Err(format!(
+                    "Tube stock '{reference}' needs a wall between zero and half its diameter"
+                ));
+            }
+        }
+
+        self.tube_stock = stock;
+        Ok(self)
+    }
+
+    pub(crate) fn tube_stock(&self) -> &BTreeMap<String, TubeStockDefinition> {
+        &self.tube_stock
+    }
+
+    pub(crate) fn with_definitions(&self, definitions: Map<String, Value>) -> Result<Self, String> {
+        let mut updated = Self::new(Value::Object(definitions))?;
+        updated.tube_stock = self.tube_stock.clone();
+        updated.with_datums(self.datum_definitions.clone())
+    }
+
+    pub(crate) fn with_datums(
+        mut self,
+        definitions: BTreeMap<String, DatumDefinition>,
+    ) -> Result<Self, String> {
+        let datums = datum::resolve(&definitions, |position| {
+            resolve_tree(position, &mut |_| None, &self.tube_stock, &mut |name| {
+                self.lookup(name)
+            })
+        })?;
+        self.datum_definitions = definitions;
+        self.datums = datums;
+        Ok(self)
+    }
+
+    pub(crate) fn datum_definitions(&self) -> &BTreeMap<String, DatumDefinition> {
+        &self.datum_definitions
+    }
+
+    pub(crate) fn datums(&self) -> &BTreeMap<String, ResolvedDatum> {
+        &self.datums
+    }
+
+    pub(crate) fn nodes(&self) -> BTreeMap<String, [f64; 3]> {
+        self.values
+            .keys()
+            .filter_map(|name| name.strip_prefix(NODE_PREFIX)?.strip_suffix("__x"))
+            .filter_map(|encoded| {
+                let name = encoded.replace('_', "-");
+                if !valid_node_id(&name) {
+                    return None;
+                }
+                let [x, y, z] = NODE_AXES.map(|axis| self.values.get(&node_axis(&name, axis)));
+                Some((name, [*x?, *y?, *z?]))
+            })
+            .collect()
     }
 
     pub(crate) fn definitions(&self) -> &Map<String, Value> {
@@ -111,7 +214,7 @@ impl Parameters {
                 .ok_or_else(|| format!("Parameter override '{name}' must be finite"))?;
             definitions.insert(name.clone(), Value::Number(number));
         }
-        Self::new(Value::Object(definitions))
+        self.with_definitions(definitions)
     }
 
     pub(crate) fn values(&self) -> &BTreeMap<String, f64> {
@@ -134,11 +237,37 @@ impl Parameters {
         input: &Value,
     ) -> Result<(Value, BTreeSet<String>), String> {
         let mut used = BTreeSet::new();
-        let numeric = resolve_tree(input, &mut |name| {
+        let mut used_datums = Vec::new();
+        let mut lookup_datum = |name: &str| {
+            let resolved = self.datums.get(name).copied()?;
+            used_datums.push(name.to_owned());
+            Some(resolved)
+        };
+        let mut lookup = |name: &str| {
             let value = self.lookup(name)?;
             used.insert(name.to_owned());
             Ok(value)
-        })?;
+        };
+        let numeric = resolve_tree(input, &mut lookup_datum, &self.tube_stock, &mut lookup)?;
+
+        let mut visited_datums = BTreeSet::new();
+        while let Some(name) = used_datums.pop() {
+            if !visited_datums.insert(name.clone()) {
+                continue;
+            }
+            match &self.datum_definitions[&name] {
+                DatumDefinition::Point { position_mm } => {
+                    if let Some(alias) = datum::point_alias(position_mm) {
+                        used_datums.push(alias.to_owned());
+                    } else {
+                        resolve_tree(position_mm, &mut |_| None, &self.tube_stock, &mut lookup)?;
+                    }
+                }
+                DatumDefinition::Axis { from, to, roll } => {
+                    used_datums.extend([from.clone(), to.clone(), roll.clone()]);
+                }
+            }
+        }
 
         let mut pending: Vec<_> = used.iter().cloned().collect();
         while let Some(name) = pending.pop() {
@@ -151,6 +280,39 @@ impl Parameters {
 
         Ok((numeric, used))
     }
+}
+
+pub(crate) fn node_updates(
+    nodes: BTreeMap<String, [f64; 3]>,
+) -> Result<Map<String, Value>, String> {
+    if nodes.is_empty() {
+        return Err("Supply at least one project node".into());
+    }
+
+    let mut updates = Map::new();
+    for (name, point) in nodes {
+        if !valid_node_id(&name) {
+            return Err(format!("Invalid project node ID '{name}'"));
+        }
+
+        for (coordinate, axis) in point.into_iter().zip(NODE_AXES) {
+            let coordinate = crate::model::mm(crate::model::micrometres(coordinate)?);
+            updates.insert(node_axis(&name, axis), Value::from(coordinate));
+        }
+    }
+    Ok(updates)
+}
+
+fn valid_node_id(name: &str) -> bool {
+    crate::storage::valid_session_id(name) && !name.contains('_')
+}
+
+fn node_axis(name: &str, axis: &str) -> String {
+    format!("{NODE_PREFIX}{}__{axis}", name.replace('-', "_"))
+}
+
+pub(crate) fn is_recipe_reference(fields: &Map<String, Value>) -> bool {
+    is_expression(fields) || fields.contains_key("node") || fields.contains_key("datum_ref")
 }
 
 fn is_expression(fields: &Map<String, Value>) -> bool {
@@ -226,9 +388,53 @@ fn evaluate_definitions(
 
 fn resolve_tree(
     input: &Value,
+    lookup_datum: &mut impl FnMut(&str) -> Option<ResolvedDatum>,
+    tube_stock: &BTreeMap<String, TubeStockDefinition>,
     lookup: &mut impl FnMut(&str) -> Result<f64, String>,
 ) -> Result<Value, String> {
     match input {
+        Value::Object(fields) if fields.contains_key("datum_ref") => {
+            let name = fields["datum_ref"]
+                .as_str()
+                .ok_or("Datum reference must name a datum")?;
+            if fields.len() > 2 || (fields.len() == 2 && !fields.contains_key("field")) {
+                return Err("Datum reference takes a name and an optional field".into());
+            }
+            let field = fields.get("field").map_or(Ok("position_mm"), |value| {
+                value
+                    .as_str()
+                    .ok_or("Datum reference field must be a string")
+            })?;
+            let datum = lookup_datum(name).ok_or_else(|| format!("Unknown datum '{name}'"))?;
+            match (datum, field) {
+                (ResolvedDatum::Point { position_mm }, "position_mm") => {
+                    Ok(serde_json::json!(position_mm))
+                }
+                (ResolvedDatum::Axis { origin_mm, .. }, "origin_mm") => {
+                    Ok(serde_json::json!(origin_mm))
+                }
+                (ResolvedDatum::Axis { length_mm, .. }, "length_mm") => {
+                    let value = round_mm_to_model_grid(length_mm)
+                        .map_err(|error| format!("Datum '{name}' length: {error}"))?;
+                    Ok(Value::from(value))
+                }
+                (ResolvedDatum::Axis { basis, .. }, "basis") => Ok(serde_json::json!(basis)),
+                _ => Err(format!("Datum '{name}' has no field '{field}'")),
+            }
+        }
+        Value::Object(fields) if fields.contains_key("node") => {
+            let name = fields["node"]
+                .as_str()
+                .filter(|name| fields.len() == 1 && valid_node_id(name))
+                .ok_or("Node reference must name one project node")?;
+            let [x, y, z] = NODE_AXES.map(|axis| lookup(&node_axis(name, axis)));
+            let missing = |_| format!("Unknown project node '{name}'");
+            Ok(serde_json::json!([
+                x.map_err(missing)?,
+                y.map_err(missing)?,
+                z.map_err(missing)?
+            ]))
+        }
         Value::Object(fields) if is_expression(fields) => {
             let scalar = Scalar::parse(input)?;
             let number = scalar.evaluate(lookup)?;
@@ -239,17 +445,40 @@ fn resolve_tree(
         Value::Object(fields) => {
             let mut resolved = Map::new();
             for (field, value) in fields {
-                let value =
-                    resolve_tree(value, lookup).map_err(|error| format!("{field}: {error}"))?;
+                let value = resolve_tree(value, lookup_datum, tube_stock, lookup)
+                    .map_err(|error| format!("{field}: {error}"))?;
                 resolved.insert(field.clone(), value);
+            }
+            if let Some(reference) = resolved.remove("stock_ref") {
+                let reference = reference
+                    .as_str()
+                    .ok_or("Tube stock reference must be a string")?;
+                let shape = fields.get("shape").and_then(Value::as_str);
+                if !matches!(shape, Some("round_tube" | "bent_round_tube")) {
+                    return Err(
+                        "stock_ref requires a round_tube or bent_round_tube primitive".into(),
+                    );
+                }
+                if ["stock", "diameter_mm", "wall_mm"]
+                    .iter()
+                    .any(|key| resolved.contains_key(*key))
+                {
+                    return Err("Use stock_ref or individual tube stock and dimensions".into());
+                }
+                let stock = tube_stock
+                    .get(reference)
+                    .ok_or_else(|| format!("Unknown tube stock '{reference}'"))?;
+                resolved.insert("stock".into(), serde_json::json!({"reference":reference,"material_grade":stock.material_grade,"condition":stock.condition}));
+                resolved.insert("diameter_mm".into(), Value::from(stock.diameter_mm));
+                resolved.insert("wall_mm".into(), Value::from(stock.wall_mm));
             }
             Ok(Value::Object(resolved))
         }
         Value::Array(values) => {
             let mut resolved = Vec::with_capacity(values.len());
             for (index, value) in values.iter().enumerate() {
-                let value =
-                    resolve_tree(value, lookup).map_err(|error| format!("[{index}]: {error}"))?;
+                let value = resolve_tree(value, lookup_datum, tube_stock, lookup)
+                    .map_err(|error| format!("[{index}]: {error}"))?;
                 resolved.push(value);
             }
             Ok(Value::Array(resolved))
@@ -343,6 +572,40 @@ impl<'a> Scalar<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn axis_recipes_track_transitive_parameters_and_recompute_overrides() {
+        let definitions = serde_json::from_value(json!({
+            "start":{"kind":"point","position_mm":[0,0,0]},
+            "end":{"kind":"point","position_mm":[{"param":"span_mm"},0,0]},
+            "end_alias":{"kind":"point","position_mm":{"datum_ref":"end"}},
+            "roll":{"kind":"point","position_mm":[0,1,0]},
+            "link":{"kind":"axis","from":"start","to":"end_alias","roll":"roll"}
+        }))
+        .unwrap();
+        let parameters = Parameters::new(json!({
+            "span_mm":{"expr":["*",{"param":"half_span_mm"},2]},
+            "half_span_mm":10,
+            "unused_mm":1
+        }))
+        .unwrap()
+        .with_datums(definitions)
+        .unwrap();
+
+        let recipe = json!({"datum_ref":"link","field":"length_mm"});
+        let (length, dependencies) = parameters.resolve_with_names(&recipe).unwrap();
+        assert_eq!(length, json!(20.0));
+        assert_eq!(
+            dependencies,
+            ["half_span_mm", "span_mm"].map(str::to_owned).into()
+        );
+
+        let scoped = parameters
+            .with_overrides(&BTreeMap::from([("half_span_mm".to_owned(), 15.0)]))
+            .unwrap();
+        assert_eq!(scoped.resolve(&recipe).unwrap(), json!(30.0));
+        assert_eq!(parameters.resolve(&recipe).unwrap(), json!(20.0));
+    }
 
     #[test]
     fn resolves_recipes_and_reports_distinct_transitive_dependencies() {

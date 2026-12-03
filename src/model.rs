@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 const MICROMETRES_PER_MM: f64 = 1000.0;
-const MAX_MM: f64 = 100_000.0;
+pub(crate) const MAX_MM: f64 = 100_000.0;
 
 pub(crate) type Point = [i64; 2];
 pub(crate) type Point3 = [i64; 3];
@@ -395,6 +395,11 @@ pub(crate) fn micrometres(value: f64) -> Result<i64, String> {
     }
 
     Ok(scaled.round() as i64)
+}
+
+pub(crate) fn round_mm_to_model_grid(value: f64) -> Result<f64, String> {
+    let rounded = (value * MICROMETRES_PER_MM).round() / MICROMETRES_PER_MM;
+    micrometres(rounded).map(mm)
 }
 
 pub(crate) fn turn(a: Point, b: Point, c: Point) -> i128 {
