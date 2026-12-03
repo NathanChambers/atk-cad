@@ -2,41 +2,31 @@
 
 Build dimensioned solid parts with an agent. Export a STEP solid for CAD exchange and a dimensioned engineering sheet for review or printing.
 
-## Build
+## What you can do
 
-From the toolkit root:
+- Build editable solids and dimensioned parts.
+- Assemble parts, measure fits and clearances, and inspect motion.
+- Export STEP solids, SVG engineering drawings, and STL meshes.
 
-```powershell
-cargo build --release --locked --bins --manifest-path atk-cad/Cargo.toml
+## Install
+
+Install a stable Rust toolchain. From the atk-cad source checkout, run:
+
+```sh
+cargo install --path . --locked
 ```
 
-Install `atk-cad` and `atk-cad-cli` on your PATH with `cargo install --path atk-cad --locked`.
+Cargo installs `atk-cad-cli` for your agent and `atk-cad` for the browser viewer. Both go in Cargo's bin directory, usually `~/.cargo/bin`.
 
-Copy the [atk-cad skill](.agents/skills/atk-cad/SKILL.md) into an `atk-cad` folder in your agent's skills directory. For a Codex project, use `.agents/skills/atk-cad/SKILL.md` under the project root.
+## Use with an agent
 
-## Create and export a part
+Add the [`atk-cad` skill](.agents/skills/atk-cad/SKILL.md) using your agent's skill installation instructions. Open the agent in your project directory and give it a task.
 
-Run the checkout-built CLI from the toolkit root. Replace `.` with an existing project directory to save the part elsewhere.
-
-```powershell
-$cad = Resolve-Path ./atk-cad/target/release/atk-cad-cli.exe
-& $cad --project . --session bracket --file ./atk-cad/tests/fixtures/stepped-bracket.json
-'{"command":"inspect"}' | & $cad --project . --session bracket
-'{"command":"export_step"}' | & $cad --project . --session bracket
-'{"command":"export_drawing"}' | & $cad --project . --session bracket
-```
-
-Open `.cad/session-bracket/drawing.svg` in a browser or vector editor. Print on A4 landscape at 100% to preserve the scale shown on the sheet. Open `.cad/session-bracket/part.step` in your CAD application.
-
-The session stores its editable source in `part.json`. Submit a new `set_part` command to replace that source, then rerun the exports to refresh the files. Different session names let you work on different parts within a project.
+> Model a stepped mounting bracket, then export a STEP solid and a dimensioned drawing.
 
 ## Open the viewer
 
-From the toolkit root, start the checkout-built viewer and open the localhost URL it prints.
-
-```powershell
-./atk-cad/target/release/atk-cad.exe --project . --session bracket
-```
+Run `atk-cad` from your project directory and open the printed URL. Pass `--session ID` to open a specific part or assembly.
 
 Use the folder button or Ctrl+P to open the project browser. Browse folders, search by model name or session ID, and narrow results by asset type. Switch between CAD thumbnails and a compact list. Use the arrow keys and Enter to open a search result. Select a placement under **Used in** to open its assembly and center the placement in the viewport.
 
@@ -49,6 +39,22 @@ Drag the 3D view to orbit, right-drag or Shift-drag to pan, and scroll to zoom. 
 The viewer follows saved model changes. Export STEP and SVG files through the CLI or MCP. The 3D view requires WebGL.
 
 Use `--port PORT` to choose a fixed port. The default is an available localhost port.
+
+## Create and export a part from the CLI
+
+Run this PowerShell quickstart from the atk-cad source checkout after installing the tools. It copies the bracket into a temporary CAD project.
+
+```powershell
+$project = Join-Path ([System.IO.Path]::GetTempPath()) ("atk-cad-bracket-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $project | Out-Null
+$recipe = (Resolve-Path ./tests/fixtures/stepped-bracket.json).Path
+atk-cad-cli --project $project --session bracket --file $recipe
+'{"command":"export_step"}' | atk-cad-cli --project $project --session bracket
+'{"command":"export_drawing"}' | atk-cad-cli --project $project --session bracket
+atk-cad --project $project --session bracket
+```
+
+The session directory `.cad/session-bracket` contains `part.json`, `part.step`, and `drawing.svg`. Open the STEP in a CAD application and the SVG in a browser or vector editor. Print on A4 landscape at 100% to preserve the drawing scale.
 
 ## Commands
 
@@ -757,3 +763,7 @@ Add `--debug` to a CLI or MCP invocation to create a JSONL recording under `.cad
 Register the absolute path to `atk-cad-cli.exe` as a stdio MCP server and pass `--project <absolute-project-directory> --session <session-id> --mcp`. MCP exposes the same commands and session data as the CLI.
 
 Use the tool name in `tools/call` and pass its fields in `arguments`. For MCP `batch`, pass `{"commands":[...]}` and include the `command` name in each entry. MCP returns the native reply as structured content and JSON text.
+
+## License
+
+[MIT](LICENSE)
