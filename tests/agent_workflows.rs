@@ -52,7 +52,7 @@ fn failed_batch_keeps_earlier_edits_and_skips_later_exports_in_cli_and_mcp() {
     fs::create_dir(&mcp_project).unwrap();
 
     let part: Value =
-        serde_json::from_str(include_str!("../examples/stepped-bracket.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/stepped-bracket.json")).unwrap();
     let commands = json!([
         part,
         {"command":"inspect"},
@@ -80,7 +80,7 @@ fn failed_batch_keeps_earlier_edits_and_skips_later_exports_in_cli_and_mcp() {
 fn malformed_batch_is_rejected_before_it_can_write() {
     let project = TestDirectory::new();
     let part: Value =
-        serde_json::from_str(include_str!("../examples/stepped-bracket.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/stepped-bracket.json")).unwrap();
     let request = json!({"command":"batch","commands":[part,{}]});
     let (output, reply) = run(&project.0, &[], &request);
 
@@ -209,7 +209,7 @@ fn project_batch_validates_before_writes_and_gates_exports_in_cli_and_mcp() {
     fs::create_dir(&cli_project).unwrap();
     fs::create_dir(&mcp_project).unwrap();
     let part: Value =
-        serde_json::from_str(include_str!("../examples/stepped-bracket.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/stepped-bracket.json")).unwrap();
     let part_step = json!({"session":"bracket","request":part});
     let malformed =
         json!([part_step, {"session":"enclosure","request":{"command":"set_assembly"}}]);

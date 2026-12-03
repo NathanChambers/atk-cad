@@ -20,7 +20,7 @@ Run the checkout-built CLI from the toolkit root. Replace `.` with an existing p
 
 ```powershell
 $cad = Resolve-Path ./atk-cad/target/release/atk-cad-cli.exe
-& $cad --project . --session bracket --file ./atk-cad/examples/stepped-bracket.json
+& $cad --project . --session bracket --file ./atk-cad/tests/fixtures/stepped-bracket.json
 '{"command":"inspect"}' | & $cad --project . --session bracket
 '{"command":"export_step"}' | & $cad --project . --session bracket
 '{"command":"export_drawing"}' | & $cad --project . --session bracket
