@@ -15,7 +15,7 @@ use crate::storage::{
     session_dir,
 };
 use crate::{
-    drawing, fastener, library, mcp, measurement, preview, query, recording, step, thumbnail,
+    drawing, editor_jobs, fastener, library, mcp, measurement, preview, query, recording, step, thumbnail,
     workspace,
 };
 use serde::Deserialize;
@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const USAGE: &str = "atk-cad-cli [--project DIR] [--session ID] [--command JSON | --file FILE | --mcp] [--debug]\n\
 Read a JSON command, array, or batch object from stdin by default. Use --batch to require an array.\n\
 Use project_batch to send commands to explicitly named sessions in this project.\n\
+Use batch_submit, batch_status, and editor_lease for persistent background jobs.\n\
 Use --commands for machine-readable help and --output FILE for a single export.\n\
 Use --replay FILE to read a debug recording, or --version for build identity.";
 pub(crate) const MAX_BATCH_COMMANDS: usize = 1024;
@@ -177,6 +178,10 @@ enum Command {
     },
     Inspect,
     ListSessions,
+    ListViewerSessions,
+    ViewerContext { id: Option<String> },
+    ListViewerSnapshots,
+    ViewerSnapshot { id: String },
     ListFolders,
     SetFolder {
         folder: String,
@@ -292,6 +297,7 @@ fn run() -> Result<ExitCode, String> {
     let mut output = None;
     let mut require_batch = false;
     let mut debug = false;
+    let mut editor_job_host = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") if args.peek().is_none() => {
@@ -331,6 +337,7 @@ fn run() -> Result<ExitCode, String> {
             }
             Some("--batch") if !require_batch => require_batch = true,
             Some("--debug") if !debug => debug = true,
+            Some("--editor-job-host") if !editor_job_host => editor_job_host = true,
             Some("--mcp") if source.is_none() => source = Some(("mcp", OsString::new())),
             _ => return Err(USAGE.into()),
         }
@@ -338,6 +345,16 @@ fn run() -> Result<ExitCode, String> {
 
     let project = open_project(&project)?;
     let directory = session_dir(&project, &session)?;
+    if editor_job_host {
+        if source.is_some() || output.is_some() || require_batch || debug {
+            return Err("Editor job host accepts only a project and session".into());
+        }
+
+        let job_directory = editor_job_directory(&directory)?;
+        editor_jobs::serve(&job_directory, move |request| execute_request(&directory, request, None))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if matches!(source, Some(("mcp", _))) && (output.is_some() || require_batch) {
         return Err("--mcp cannot be combined with --output or --batch".into());
     }
@@ -371,13 +388,41 @@ fn run() -> Result<ExitCode, String> {
     if let Some(output) = output {
         add_output_path(&mut request, output)?;
     }
-    let reply = execute_request(&directory, request, recorder.as_mut());
+    let reply = execute_client_request(&directory, request, recorder.as_mut());
     println!("{reply}");
     Ok(if reply["ok"] == true {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn editor_job_directory(directory: &Path) -> Result<PathBuf, String> {
+    let session = session_id(directory)?;
+    let project = project_directory(directory)?;
+    Ok(project.join(".cad").join("editor-sessions").join(format!("session-{session}")))
+}
+
+pub(crate) fn execute_client_request(
+    directory: &Path,
+    request: Value,
+    recorder: Option<&mut recording::Recording>,
+) -> Value {
+    if request["command"].as_str().is_some_and(editor_jobs::is_control) {
+        return editor_job_directory(directory).and_then(|job_directory| {
+            let project = project_directory(directory)?;
+            let session = session_id(directory)?;
+            let arguments = [
+                OsString::from("--project"),
+                project.as_os_str().to_owned(),
+                OsString::from("--session"),
+                OsString::from(session),
+            ];
+            editor_jobs::route(&job_directory, &arguments, &request)
+        }).unwrap_or_else(|error| json!({"ok":false,"error":error}));
+    }
+
+    execute_request(directory, request, recorder)
 }
 
 fn add_output_path(request: &mut Value, output: OsString) -> Result<(), String> {
@@ -539,6 +584,10 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::ListSessions => {
             Ok(json!({"sessions":list_sessions(project_directory(directory)?)}))
         }
+        Command::ListViewerSessions => crate::viewer_context::list(project_directory(directory)?, false),
+        Command::ViewerContext { id } => crate::viewer_context::get(project_directory(directory)?, id.as_deref(), false),
+        Command::ListViewerSnapshots => crate::viewer_context::list(project_directory(directory)?, true),
+        Command::ViewerSnapshot { id } => crate::viewer_context::get(project_directory(directory)?, Some(&id), true),
         Command::ListFolders => library::folders(project_directory(directory)?),
         Command::ListTrash => {
             Ok(json!({"trash":workspace::list_trash(project_directory(directory)?)}))

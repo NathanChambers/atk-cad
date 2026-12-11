@@ -49,6 +49,9 @@
                 </button>
             </div>
             <div class="control-group header-actions" role="group" aria-label="Workspace tools">
+                <button id="viewer-snapshots-open" type="button" class="icon-control" popovertarget="viewer-snapshots" aria-label="Snapshots" title="Snapshots">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h4l2-3h4l2 3h4v13H4Z"/><circle cx="12" cy="13" r="3.5"/></svg>
+                </button>
                 <button id="measure-mode-inspect" type="button" class="icon-control" aria-label="Inspect" aria-pressed="false" aria-controls="measure-panel" title="Inspect" disabled>
                     <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5.5 5.5M7 10h6m-3-3v6"/></svg>
                 </button>
@@ -122,6 +125,16 @@
         <section id="kinematics-provenance" class="kinematics-popover" popover aria-label="Run details">
             <div class="kinematics-heading"><h2>Run details</h2><button type="button" popovertarget="kinematics-provenance" popovertargetaction="hide" aria-label="Close run details">×</button></div>
             <dl></dl>
+        </section>
+        <section id="viewer-snapshots" popover aria-label="Snapshots">
+            <h2>Snapshots</h2>
+            <form id="viewer-snapshot-form">
+                <input id="viewer-snapshot-name" type="text" aria-label="Snapshot name" placeholder="Name (optional)" maxlength="80">
+                <button type="submit">Save</button>
+            </form>
+            <ul id="viewer-snapshot-list" aria-label="Saved snapshots"></ul>
+            <input id="viewer-snapshot-reference" aria-label="Snapshot reference" readonly hidden>
+            <p id="viewer-snapshot-status" role="status"></p>
         </section>
         <aside id="assembly-panel" aria-label="Assembly parts" hidden>
             <div class="assembly-heading">

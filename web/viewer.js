@@ -1300,14 +1300,269 @@ async function refresh() {
         enableCamera(!modelError);
         updateMeasurement();
         showStatus(modelError);
+        if (pendingSnapshot) void manageSnapshot(restorePendingSnapshot);
     } catch (error) {
-        if (!controller.signal.aborted) clearPart(error.message);
+        if (!controller.signal.aborted) {
+            if (pendingSnapshot) {
+                pendingSnapshot = null;
+                snapshotStatus.textContent = error.message;
+            }
+            clearPart(error.message);
+        }
     } finally {
         if (pending === controller) pending = null;
     }
 }
 
+function captureViewerContext() {
+    if (!shown || !savedRevision || !loadedStamp || !model || modelError || pendingSnapshot) return null;
+
+    const bounds = isAssembly && selectedItems.length ? model.savedPlacementBounds(selectedItems) : null;
+    const mode = drawingPopover.matches(':popover-open') ? 'drawing'
+        : parameterOverlayOpen ? 'parameters'
+        : interaction?.active ? 'interact'
+        : !kinematics.panel.hidden ? 'kinematics'
+        : measurement?.mode ?? 'view';
+    const point = snap => snap && ({ id: snap.id ?? null, point_mm: snap.point_mm ?? null, kind: snap.kind ?? null });
+    return {
+        schema_version: 1,
+        tool: 'atk-cad',
+        session: shown,
+        revision: savedRevision,
+        view_revision: loadedStamp,
+        kind: isAssembly ? 'assembly' : 'part',
+        mode,
+        last_interaction_unix_ms: lastInteraction,
+        camera: model.reviewCamera(),
+        placements: [...selectedItems],
+        region: bounds ? { min_mm: bounds.min, max_mm: bounds.max } : null,
+        hidden_placements: [...presentationHiddenItems()],
+        ghosted_placements: [...ghostRoots],
+        section: sectionAnchor ? {
+            anchor: sectionAnchor,
+            plane: sectionPlane.value,
+            offset_mm: Number(sectionOffset.value),
+            flip: sectionFlip.checked,
+        } : null,
+        measurement: {
+            placement: measurement?.target?.placement ?? null,
+            features: Array.from(measurement?.inspected ?? [], ([feature, selection]) => ({
+                id: feature.id ?? null, kind: feature.kind ?? null, label: feature.label ?? null,
+                snap: point(selection.snap), dimension: selection.dimension ?? null,
+            })),
+            start: point(measurement?.distanceStart),
+            end: point(measurement?.distanceEnd),
+        },
+        pose: interaction?.pose ?? {},
+        joint: interaction?.joint?.id ?? null,
+        parameter: selectedParameter,
+        viewport: { width: canvas.clientWidth, height: canvas.clientHeight },
+    };
+}
+
+const snapshotPanel = document.querySelector('#viewer-snapshots');
+const snapshotForm = document.querySelector('#viewer-snapshot-form');
+const snapshotSave = snapshotForm.querySelector('button[type="submit"]');
+const snapshotName = document.querySelector('#viewer-snapshot-name');
+const snapshotList = document.querySelector('#viewer-snapshot-list');
+const snapshotStatus = document.querySelector('#viewer-snapshot-status');
+const snapshotReference = document.querySelector('#viewer-snapshot-reference');
+const viewerSessionId = crypto.randomUUID();
+let pendingSnapshot = null;
+let publishedState = '';
+let publishTime = 0;
+let publishing = false;
+let publishingEnabled = true;
+let snapshotBusy = false;
+let lastInteraction = Date.now();
+for (const event of ['pointerdown', 'pointerup', 'keydown', 'wheel']) {
+    window.addEventListener(event, () => { lastInteraction = Date.now(); }, { passive: true });
+}
+
+async function contextRequest(path, request) {
+    const options = request ? {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+    } : { cache: 'no-store' };
+    const response = await fetch(path, options);
+    const reply = await response.json();
+    if (!response.ok || !reply.ok) throw new Error(reply.error || 'Could not access viewer context.');
+    return reply.result;
+}
+
+async function publishViewerContext() {
+    if (!publishingEnabled || publishing || !shown || !model || modelError) return;
+    const context = captureViewerContext();
+    if (!context) return;
+    const state = JSON.stringify(context);
+    if (publishedState === state && Date.now() - publishTime < 25000) return;
+
+    publishing = true;
+    try {
+        await contextRequest('/api/viewer-context', {
+            action: 'publish', id: viewerSessionId, context: { ...context, ...model.reviewVisibility() },
+        });
+        publishedState = state;
+        publishTime = Date.now();
+    } catch (error) {
+        snapshotStatus.textContent = error.message;
+    } finally {
+        publishing = false;
+    }
+}
+
+async function refreshSnapshots() {
+    snapshotList.replaceChildren();
+    const snapshots = await contextRequest('/api/viewer-snapshots');
+    if (!snapshots.length) {
+        const empty = document.createElement('li');
+        empty.textContent = 'No saved snapshots';
+        snapshotList.append(empty);
+        return;
+    }
+    for (const snapshot of snapshots) {
+        const row = document.createElement('li');
+        const title = document.createElement('span');
+        title.textContent = snapshot.name + ' · ' + snapshot.session;
+        const restore = document.createElement('button');
+        restore.type = 'button';
+        restore.textContent = 'Restore';
+        restore.setAttribute('aria-label', 'Restore ' + snapshot.name);
+        restore.addEventListener('click', () => void manageSnapshot(async () => {
+            pendingSnapshot = await contextRequest('/api/viewer-snapshots?id=' + snapshot.id);
+            if (pendingSnapshot.context.session === shown && !modelError) restorePendingSnapshot();
+            else selectWorkspace(pendingSnapshot.context.session);
+        }));
+        const copy = document.createElement('button');
+        copy.type = 'button';
+        copy.textContent = 'Copy';
+        copy.setAttribute('aria-label', 'Copy reference for ' + snapshot.name);
+        copy.addEventListener('click', async () => {
+            const reference = 'atk-cad snapshot ' + JSON.stringify(snapshot.name) + ' [' + snapshot.id + ']';
+            snapshotReference.hidden = true;
+            try {
+                await navigator.clipboard.writeText(reference);
+                snapshotStatus.textContent = 'Reference copied.';
+            } catch {
+                snapshotReference.hidden = false;
+                snapshotReference.value = reference;
+                snapshotReference.select();
+                snapshotStatus.textContent = 'Copy the selected reference.';
+            }
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Delete';
+        remove.setAttribute('aria-label', 'Delete ' + snapshot.name);
+        remove.addEventListener('click', () => void manageSnapshot(async () => {
+            await contextRequest('/api/viewer-context', { action: 'delete', id: snapshot.id });
+            await refreshSnapshots();
+            snapshotStatus.textContent = 'Snapshot deleted.';
+        }));
+        row.append(title, restore, copy, remove);
+        snapshotList.append(row);
+    }
+}
+
+async function manageSnapshot(work) {
+    if (snapshotBusy) return;
+    snapshotBusy = true;
+    snapshotSave.disabled = true;
+    try {
+        await work();
+    } catch (error) {
+        snapshotStatus.textContent = error.message;
+    } finally {
+        snapshotSave.disabled = false;
+        snapshotBusy = false;
+    }
+}
+
+function restorePendingSnapshot() {
+    if (pendingSnapshot?.context.session !== shown || !model || modelError) return;
+    const { context, stale } = pendingSnapshot;
+    pendingSnapshot = null;
+    const camera = context.camera;
+    if (!Array.isArray(camera.target_mm) || camera.target_mm.length !== 3
+        || ![...camera.target_mm, camera.yaw, camera.pitch, camera.scale_mm].every(Number.isFinite)
+        || camera.scale_mm <= 0 || typeof camera.perspective !== 'boolean') {
+        throw new Error('The snapshot has an invalid camera.');
+    }
+    interaction?.close();
+    kinematics.close();
+    closeParameters();
+    if (drawingPopover.matches(':popover-open')) drawingPopover.hidePopover();
+    measurement?.setMode(null);
+    isolatedView = null;
+    hiddenItems.clear();
+    for (const id of context.hidden_placements ?? []) {
+        if (assemblyRows.has(id)) hiddenItems.add(id);
+    }
+    ghostRoots = (context.ghosted_placements ?? []).filter(id => assemblyRows.has(id));
+    const section = context.section;
+    sectionAnchor = section && !stale ? section.anchor : null;
+    if (sectionAnchor) {
+        sectionPlane.value = section.plane;
+        sectionOffset.value = section.offset_mm;
+        sectionFlip.checked = section.flip;
+    }
+    updateSectionPlane();
+    setSelection((context.placements ?? []).filter(id => assemblyRows.has(id)));
+    model.restoreReviewCamera(camera);
+    markView(camera.perspective ? 'perspective' : null);
+    if (context.mode === 'inspect' || context.mode === 'distance') measurement?.setMode(context.mode);
+    if (context.mode === 'parameters' && !parametersOpen.hidden) {
+        parametersPopover.showPopover();
+        selectParameter(context.parameter);
+    }
+    if (context.mode === 'drawing' && !drawingOpen.disabled) drawingPopover.showPopover();
+    if (context.mode === 'kinematics' && isAssembly) void kinematics.show();
+    if (!stale && context.mode === 'interact' && interaction?.joints.size) {
+        interaction.open(context.joint, context.pose);
+    }
+    snapshotStatus.textContent = stale
+        ? 'Model changed since capture. Restored the camera and matching placements.'
+        : 'Snapshot restored.';
+}
+
+snapshotPanel.addEventListener('toggle', () => {
+    if (snapshotPanel.matches(':popover-open')) {
+        snapshotReference.hidden = true;
+        void manageSnapshot(refreshSnapshots);
+    }
+});
+snapshotForm.addEventListener('submit', event => {
+    event.preventDefault();
+    void manageSnapshot(async () => {
+        const context = captureViewerContext();
+        if (!context) throw new Error('Open a saved model before capturing a snapshot.');
+        const snapshot = await contextRequest('/api/viewer-context', {
+            action: 'save', id: crypto.randomUUID(), name: snapshotName.value,
+            context: { ...context, ...model.reviewVisibility() },
+        });
+        snapshotForm.reset();
+        await refreshSnapshots();
+        snapshotStatus.textContent = 'Saved ' + snapshot.name + '.';
+    });
+});
+window.addEventListener('pagehide', () => {
+    publishingEnabled = false;
+    void fetch('/api/viewer-context', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'unpublish', id: viewerSessionId }),
+        keepalive: true,
+    }).catch(() => {});
+});
+window.addEventListener('pageshow', () => {
+    publishingEnabled = true;
+    publishTime = 0;
+});
+setInterval(() => void publishViewerContext(), 600);
+
 void refresh();
+if (initialLocation.searchParams.get('view_snapshots') === '1') snapshotPanel.showPopover();
 setInterval(() => {
     if (!document.hidden && !pending && !workspacePicker.open) void refresh();
 }, 1800);

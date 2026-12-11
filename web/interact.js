@@ -69,14 +69,15 @@ export class AssemblyInteraction {
         this.nodeLayer.replaceChildren(...this.nodes.values());
     }
 
-    open() {
+    open(joint = null, pose = null) {
         if (this.active || !this.joints.size) return;
 
         this.active = true;
         this.panel.hidden = false;
         this.button.setAttribute('aria-pressed', 'true');
         this.activeChanged(true);
-        const first = this.joints.keys().next().value;
+        if (pose) this.restorePose(pose);
+        const first = this.joints.has(joint) ? joint : this.joints.keys().next().value;
         void this.selectJoint(first);
     }
 
@@ -203,13 +204,20 @@ export class AssemblyInteraction {
             return;
         }
 
-        this.pose[id] = allowed;
+        this.restorePose({ ...this.pose, [id]: allowed });
+        this.updateReadout();
+    }
+
+    restorePose(pose) {
+        this.pose = Object.fromEntries([...this.joints.values()].map(joint => {
+            const value = pose[joint.id];
+            return [joint.id, Number.isFinite(value) ? value : this.savedPose[joint.id]];
+        }));
         const transforms = new Map();
         for (const joint of this.joints.values()) {
             const delta = this.pose[joint.id] - this.savedPose[joint.id];
             if (delta) transforms.set(joint.item, jointTransform(joint, delta));
         }
-        this.updateReadout();
         this.model.setMotionPreview(transforms);
     }
 

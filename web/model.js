@@ -160,6 +160,32 @@ export class ModelView {
         return { target_mm, yaw, pitch, scale_mm: this.bounds.extent / this.zoom, perspective };
     }
 
+    reviewVisibility() {
+        const { rect, projectDetail } = this.overlayProjection();
+        const visible = this.items.filter(item => !this.hiddenItems.has(item.id));
+        const inView = visible.filter(item => {
+            const { min, max } = meshBounds([item]);
+            const corners = [];
+            for (const x of [min[0], max[0]]) {
+                for (const y of [min[1], max[1]]) {
+                    for (const z of [min[2], max[2]]) {
+                        const point = projectDetail([x, y, z]);
+                        if (point) corners.push(point);
+                    }
+                }
+            }
+            return corners.length > 0
+                && corners.some(point => point.x >= 0)
+                && corners.some(point => point.x <= rect.width)
+                && corners.some(point => point.y >= 0)
+                && corners.some(point => point.y <= rect.height);
+        });
+        return {
+            visible_placements: visible.map(item => item.id).filter(Boolean),
+            in_view_placements: inView.map(item => item.id).filter(Boolean),
+        };
+    }
+
     restoreReviewCamera(camera) {
         this.target = this.normalizedPoint(camera.target_mm);
         this.yaw = camera.yaw;

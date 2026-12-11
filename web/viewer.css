@@ -614,3 +614,55 @@ footer {
     .control-group { gap: 1px; padding: 2px; }
     .control-group .icon-control { width: 30px; }
 }
+
+#viewer-snapshots {
+    inset: 64px 16px auto auto;
+    margin: 0;
+    width: min(420px, calc(100vw - 32px));
+    max-height: calc(100vh - 84px);
+    box-sizing: border-box;
+    padding: 16px;
+    color: inherit;
+    background: #19212b;
+    border: 1px solid #3d4959;
+    border-radius: 10px;
+}
+
+#viewer-snapshots h2 {
+    margin: 0 0 12px;
+    font-size: 1rem;
+}
+
+#viewer-snapshot-form,
+#viewer-snapshot-list li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+#viewer-snapshot-form input,
+#viewer-snapshot-list span {
+    flex: 1;
+    min-width: 0;
+}
+
+#viewer-snapshot-list {
+    display: grid;
+    gap: 6px;
+    padding: 0;
+    list-style: none;
+}
+
+#viewer-snapshot-list li {
+    padding-top: 6px;
+    border-top: 1px solid #3d4959;
+}
+
+#viewer-snapshot-list span {
+    overflow-wrap: anywhere;
+}
+
+#viewer-snapshot-status {
+    margin: 8px 0 0;
+    font-size: 0.85rem;
+}

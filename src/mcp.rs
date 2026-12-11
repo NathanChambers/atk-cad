@@ -1,4 +1,5 @@
-use crate::cli::{MAX_BATCH_COMMANDS, execute_request};
+use crate::cli::{MAX_BATCH_COMMANDS, execute_client_request};
+use crate::editor_jobs;
 use crate::recording::Recording;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -31,6 +32,12 @@ pub(crate) fn catalog() -> Value {
     })];
 
     let point = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    tools.extend([
+        json!({"name":"list_viewer_sessions","description":"List live CAD viewer tabs for this project. Use when the user refers to an onscreen selection.","inputSchema":{"type":"object","additionalProperties":false}}),
+        json!({"name":"viewer_context","description":"Read a CAD viewer tab's current camera, mode, selected placements and region, and visible geometry. Omit id only when one tab is active.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"additionalProperties":false}}),
+        json!({"name":"list_viewer_snapshots","description":"List named CAD viewer snapshots saved in this project.","inputSchema":{"type":"object","additionalProperties":false}}),
+        json!({"name":"viewer_snapshot","description":"Read a named CAD viewer snapshot by its ID and check whether its model revision is stale.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
+    ]);
     let session_id =
         json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"});
     let pose = json!({"type":"object","propertyNames":session_id,"additionalProperties":{"type":"number"}});
@@ -636,6 +643,7 @@ pub(crate) fn catalog() -> Value {
                 "items":project_step}}}
     }));
 
+    tools.extend(editor_jobs::tools());
     Value::Array(tools)
 }
 
@@ -706,7 +714,7 @@ fn dispatch(
                 None => return Some(error(-32602, "Expected protocolVersion")),
             };
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"atk-cad","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Batch commands with known inputs. Use project_batch for ordered commands across named sessions. Split batches when later inputs depend on returned data. Use list_sessions to discover saved models and help to look up command schemas."})
+                "instructions":"Batch commands with known inputs. Use batch_submit with a stable ID and batch_status to recover work across client disconnects. Use project_batch for ordered commands across named sessions. Split batches when later inputs depend on returned data. Use list_sessions to discover saved models and help to look up command schemas."})
         }
         "ping" => json!({}),
         "tools/list" if params.get("cursor").is_none() => json!({"tools":catalog}),
@@ -731,7 +739,7 @@ fn dispatch(
                 return Some(error(-32602, "Use the MCP tool name to select the command"));
             }
 
-            let reply = execute_request(directory, Value::Object(arguments), recorder);
+            let reply = execute_client_request(directory, Value::Object(arguments), recorder);
             json!({"content":[{"type":"text","text":reply.to_string()}],
                 "structuredContent":reply,"isError":reply["ok"] == false})
         }

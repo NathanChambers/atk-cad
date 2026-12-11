@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct TestDirectory(PathBuf);
 
@@ -13,8 +13,10 @@ impl TestDirectory {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("atk-cad-workflows-{}-{stamp}", std::process::id()));
+        let root = std::env::var_os("ATK_RUN_PROJECT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("atk-cad-workflows-{}-{stamp}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -41,6 +43,66 @@ fn run(project: &Path, arguments: &[&str], request: &Value) -> (Output, Value) {
     let output = process.wait_with_output().unwrap();
     let reply = serde_json::from_slice(&output.stdout).unwrap();
     (output, reply)
+}
+
+#[test]
+fn editor_job_can_be_polled_while_waiting_for_the_cad_write_lock() {
+    let project = TestDirectory::new();
+    let cad = project.0.join(".cad");
+    fs::create_dir(&cad).unwrap();
+    let lock = fs::File::create(cad.join("workspace.lock")).unwrap();
+    lock.lock().unwrap();
+    let wait_for_close = || {
+        let path = cad.join("editor-sessions/session-default/batch-jobs/editor.lock");
+        let editor_lock = fs::File::options().read(true).write(true).open(path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match editor_lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    assert!(Instant::now() < deadline, "job editor did not release its lock");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("Read editor lock: {error}"),
+            }
+        }
+    };
+
+    let commands = json!([{"command":"set_part","part":{
+        "name":"Reconnectable part","profile_mm":[[0,0],[20,0],[0,20]],"height_mm":3
+    }}]);
+    let submit = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"batch_submit","arguments":{"id":"test-job","commands":commands}
+    }});
+    let (_, acknowledgement) = run(&project.0, &["--mcp"], &submit);
+    assert_eq!(acknowledgement["result"]["structuredContent"]["result"]["id"], "test-job");
+
+    let status_request = json!({"command":"batch_status","id":"test-job"});
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = run(&project.0, &[], &status_request);
+        if status["result"]["state"] == "running" {
+            assert_eq!(status["result"]["current_command"], 1);
+            break;
+        }
+        assert_eq!(status["result"]["state"], "queued", "{status}");
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (_, close) = run(&project.0, &[], &json!({"command":"editor_lease","action":"close_when_idle"}));
+    assert_eq!(close["result"]["closing"], true, "{close}");
+    drop(lock);
+    wait_for_close();
+
+    let (_, receipt) = run(&project.0, &[], &json!({"command":"batch_status","id":"test-job","reply":1}));
+    assert_eq!(receipt["result"]["state"], "completed", "{receipt}");
+    assert_eq!(receipt["result"]["reply"]["ok"], true, "{receipt}");
+    let (_, repeated) = run(&project.0, &[], &json!({"command":"batch_submit","id":"test-job","commands":commands}));
+    assert_eq!(repeated["result"]["state"], "completed", "{repeated}");
+    let (_, close) = run(&project.0, &[], &json!({"command":"editor_lease","action":"close_when_idle"}));
+    assert_eq!(close["ok"], true, "{close}");
+    wait_for_close();
 }
 
 #[test]

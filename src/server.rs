@@ -1,6 +1,6 @@
 use crate::assembly::{Assembly, PreparedCollision};
 use crate::parameters::Parameters;
-use crate::{cli, drawing, library, preview, storage};
+use crate::{cli, drawing, library, preview, storage, viewer_context};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -87,6 +87,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let project = storage::open_project(&project)?;
     storage::session_dir(&project, &session)?;
+    viewer_context::prune_live(&project);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let address = listener.local_addr()?;
     println!("CAD viewer at http://{address}/");
@@ -135,6 +136,7 @@ fn serve(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(750)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    const MAX_CONTEXT_BODY: usize = 128 * 1024;
     let mut reader = BufReader::new(&stream).take(8192);
     let mut request = String::new();
     if reader.read_line(&mut request)? == 0 {
@@ -144,7 +146,8 @@ fn serve(
     let mut words = request.split_whitespace();
     let method = words.next().unwrap_or("");
     let target = words.next().unwrap_or("");
-    let management = method == "POST" && target == "/api/library/manage";
+    let context_write = method == "POST" && target == "/api/viewer-context";
+    let management = context_write || (method == "POST" && target == "/api/library/manage");
     if management && (words.next() != Some("HTTP/1.1") || words.next().is_some()) {
         return management_error(&mut stream, "400 Bad Request", "Invalid request line");
     }
@@ -212,8 +215,17 @@ fn serve(
     }
 
     if management {
+        let host = host.as_deref().unwrap_or_default();
+        if context_write {
+            reader.set_limit(MAX_CONTEXT_BODY as u64);
+            let result = match management_headers.read_request(host, port, &mut reader, MAX_CONTEXT_BODY) {
+                Ok(request) => viewer_context::update(project, request),
+                Err((status, message)) => return management_error(&mut stream, status, &message),
+            };
+            return context_response(&mut stream, result);
+        }
         let result =
-            management_headers.read_request(host.as_deref().unwrap_or_default(), port, &mut reader);
+            management_headers.read_request(host, port, &mut reader, MAX_MANAGEMENT_BODY);
         return match result {
             Ok(request) => manage(&mut stream, project, request),
             Err((status, message)) => management_error(&mut stream, status, &message),
@@ -317,6 +329,14 @@ fn serve(
         "/api/library" => {
             let body = library::catalog(project).to_string();
             response(&mut stream, "200 OK", "application/json", &body)
+        }
+        "/api/viewer-snapshots" => {
+            let result = if let Some(id) = query.strip_prefix("id=") {
+                viewer_context::get(project, Some(id), true)
+            } else {
+                viewer_context::list(project, true)
+            };
+            context_response(&mut stream, result)
         }
         "/api/thumbnail" => {
             let session = query
@@ -622,12 +642,13 @@ impl ManagementHeaders {
         slot.replace(value.to_owned()).is_none()
     }
 
-    fn read_request(
+    fn read_request<T: serde::de::DeserializeOwned>(
         self,
         host: &str,
         port: u16,
         reader: &mut io::Take<impl Read>,
-    ) -> Result<ManagementRequest, (&'static str, String)> {
+        max_body: usize,
+    ) -> Result<T, (&'static str, String)> {
         let origin_host = if port == 80 {
             host.strip_suffix(":80").unwrap_or(host)
         } else {
@@ -672,7 +693,7 @@ impl ManagementHeaders {
         let length = length
             .parse::<usize>()
             .map_err(|_| ("400 Bad Request", "Invalid Content-Length".into()))?;
-        if length > MAX_MANAGEMENT_BODY || length as u64 > reader.limit() {
+        if length > max_body || length as u64 > reader.limit() {
             return Err((
                 "413 Content Too Large",
                 "Management request body is too large".into(),
@@ -744,6 +765,13 @@ fn management_error(stream: &mut TcpStream, status: &str, message: &str) -> io::
     response(stream, status, "application/json", &body.to_string())
 }
 
+fn context_response(stream: &mut TcpStream, result: Result<Value, String>) -> io::Result<()> {
+    match result {
+        Ok(result) => response(stream, "200 OK", "application/json", &json!({"ok":true,"result":result}).to_string()),
+        Err(error) => management_error(stream, "400 Bad Request", &error),
+    }
+}
+
 fn thumbnail_response(
     stream: &mut TcpStream,
     project: &Path,
@@ -769,7 +797,7 @@ fn thumbnail_response(
     }
 }
 
-fn view_stamp(project: &Path, session: &str) -> u64 {
+pub(crate) fn view_stamp(project: &Path, session: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     library::read_revision(project, session).hash(&mut hasher);
     std::fs::read(crate::parameters::document_path(project))
@@ -826,13 +854,10 @@ fn view(project: &Path, session: &str) -> (&'static str, String) {
         let mut project_hash = DefaultHasher::new();
         project.hash(&mut project_hash);
         view["project_key"] = json!(format!("{:016x}", project_hash.finish()));
-        if view.get("assembly_items").is_some() {
-            if library::read_revision(project, session) != revision {
-                return Err("Assembly changed while loading. Reload the workspace and try again.".into());
-            }
-
-            view["revision"] = json!(format!("{revision:016x}"));
+        if library::read_revision(project, session) != revision {
+            return Err("Model changed while loading. Reload the workspace and try again.".into());
         }
+        view["revision"] = json!(format!("{revision:016x}"));
         Ok(view)
     });
 

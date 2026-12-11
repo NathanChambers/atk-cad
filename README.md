@@ -764,6 +764,31 @@ Register the absolute path to `atk-cad-cli.exe` as a stdio MCP server and pass `
 
 Use the tool name in `tools/call` and pass its fields in `arguments`. For MCP `batch`, pass `{"commands":[...]}` and include the `command` name in each entry. MCP returns the native reply as structured content and JSON text.
 
+### Background editor jobs
+
+Use `batch_submit` when an edit or export may outlast the client connection. Choose a stable job ID before submitting and use the same project and session for subsequent calls.
+
+```json
+{"command":"batch_submit","id":"bracket-export","commands":[{"command":"export_step","output_path":"bracket.step"}]}
+```
+
+Poll with `{"command":"batch_status","id":"bracket-export"}`. Add `"reply":1` to read the first command's saved reply. If submission times out, repeat the same ID and commands to retrieve the original job. Reusing an ID with different commands fails. The editor runs work through the normal CAD command dispatcher, including the existing project write lock. An editor process exit during work leaves the job interrupted. Check its receipts and saved model before submitting replacement work.
+
+Use `editor_lease` with `action` set to `status`, `renew`, `pin`, `unpin`, or `close_when_idle`. Closing lets active work finish and preserves receipts. CLI and MCP use the same jobs and lease. The existing `batch` and `project_batch` commands return their synchronous replies.
+
 ## License
 
 [MIT](LICENSE)
+
+### Viewer context and snapshots
+
+Open a saved model in the CAD viewer and select a placement or use Inspect, Distance, or Interact. Each viewer tab publishes its current context to a local temporary file. Use the same project path with the CLI or MCP:
+
+```json
+{"command":"list_viewer_sessions"}
+{"command":"viewer_context","id":"VIEWER_ID"}
+```
+
+Omit `id` when exactly one viewer context is active. Otherwise, use the list to identify the tab by model session, mode, and last interaction. The context includes the camera, selected placement IDs, selected placement bounds, measurement references, mode, pose, section, and visibility. `in_view_placements` estimates viewport overlap from projected placement bounds. It does not determine occlusion.
+
+Open **Snapshots** and choose **Save** to capture the current state. Leave the name empty to use a short automatic name such as **Snapshot 1**. Use **Copy** to paste the tool, name, and snapshot ID into an agent prompt. The panel also restores or deletes saved snapshots. Captures survive viewer restarts in `.cad/viewer-snapshots` and do not change geometry. Use `list_viewer_snapshots` and `viewer_snapshot` with an ID to read captures from the CLI or MCP. The CLI flags stale captures when the model or its parameter inputs change. Restore reapplies the camera, matching placements, presentation, and supported modes. Measurement references are recorded for queries.
