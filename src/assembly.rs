@@ -530,6 +530,31 @@ impl Assembly {
             .check_clearance(self, pose)
     }
 
+    pub(crate) fn surroundings(
+        &self,
+        project: &Path,
+        parameters: &Parameters,
+        placement: &str,
+        radius: f64,
+        mut within: Vec<String>,
+        pose: &BTreeMap<String, f64>,
+    ) -> Result<Value, String> {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err("Expected nonnegative finite radius_mm".into());
+        }
+        let pose = self.pose_with(pose)?;
+        let (_, frame) = self.posed_placement(project, parameters, placement, &pose)?;
+        let prepared = if within.is_empty() {
+            self.prepare_collision(project, parameters)?
+        } else {
+            within.push(placement.to_owned());
+            let scopes = ClearanceScopes { left: within, right: Vec::new() };
+            self.prepare_scoped_bodies(project, parameters, &scopes, "neighbourhood")?
+        };
+        let bodies = prepared.placed_bodies(self, &pose)?;
+        motion::surroundings(&bodies, placement, radius, frame)
+    }
+
     pub(crate) fn check_scoped_clearance(
         &self,
         project: &Path,

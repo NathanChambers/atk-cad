@@ -1,3 +1,5 @@
+#[path = "../web/explorer.rs"]
+mod explorer;
 use crate::assembly::{Assembly, PreparedCollision};
 use crate::parameters::Parameters;
 use crate::{cli, drawing, library, preview, storage, viewer_context};
@@ -272,6 +274,8 @@ fn serve(
             "text/html",
             include_str!("../web/index.html"),
         ),
+        "/explorer.js" => response(&mut stream, "200 OK", "text/javascript", include_str!("../web/explorer.js")),
+        "/api/explorer" => response(&mut stream, "200 OK", "application/json", &explorer::snapshot(project, "cad")),
         "/viewer.css" => response(
             &mut stream,
             "200 OK",

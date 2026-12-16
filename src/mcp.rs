@@ -113,6 +113,7 @@ pub(crate) fn catalog() -> Value {
         {"type":"object","additionalProperties":false,"required":["type","name"],
             "properties":{"type":{"const":"clearance"},"name":step_name,"pose":pose}}
     ]}});
+    tools.push(json!({"name":"mesh_snapshot","description":"Read world-space CAD preview triangles in millimetres per resolved placement with transforms and part specifications. Static geometry only, no editable constraints.","inputSchema":{"type":"object","additionalProperties":false}}));
     tools.push(json!({"name":"analysis_snapshot","description":"Read revisioned assembly inputs for an external analysis tool, including placement paths, resolved transforms, and named datum bindings.","inputSchema":{"type":"object","additionalProperties":false}}));
     tools.push(json!({"name":"register_kinematics","description":"Save a version 1 external kinematics bundle under a run ID for the current assembly snapshot. Identical retries are idempotent.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["id","bundle"],"properties":{
@@ -158,6 +159,12 @@ pub(crate) fn catalog() -> Value {
             "Save joint positions in the active assembly. Omitted joints keep their positions.",
             json!(["pose"]),
             json!({"pose":pose}),
+        ),
+        (
+            "query_surroundings",
+            "Find neighbours of a leaf placement by minimum solid gap in mm at the saved or supplied pose. Restrict within to placement paths to avoid loading other branches. Returns assembly-space bounds, target frame and overlap flags.",
+            json!(["placement","radius_mm"]),
+            json!({"pose":pose,"placement":{"type":"string","minLength":1},"radius_mm":{"type":"number","minimum":0},"within":{"type":"array","items":{"type":"string","minLength":1}}}),
         ),
         (
             "check_assembly_clearance",
@@ -208,7 +215,7 @@ pub(crate) fn catalog() -> Value {
             "properties":{"action":{"const":"remove"},"id":session_id}}
     ]}});
     tools.push(json!({"name":"patch_assembly","description":"Append, update, or remove assembly placements by stable ID. Use datum_axis to make a placement follow a named project datum axis, datum_parameters to make source dimensions follow named axis lengths, and parameter_overrides for fixed numeric values.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":patches}}}));
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":patches,"response":{"enum":["minimal","changes","full"]}}}}));
     tools.push(json!({"name":"place_by_datum","description":"Place a part at a named mounting datum of a direct assembly item at the saved pose. Supply an explicit assembly rotation.",
         "inputSchema":{"type":"object","additionalProperties":false,"required":["placement"],"properties":{
             "placement":{"type":"object","additionalProperties":false,
@@ -397,7 +404,17 @@ pub(crate) fn catalog() -> Value {
     }});
     tools.push(json!({"name":"patch_solid","description":"Update base fields or ordered operations by stable ID while preserving unrelated recipe expressions.",
         "inputSchema":{"type":"object","additionalProperties":false,"$defs":solid_definitions,
-            "properties":{"base":base_patch,"operations":solid_patches}}}));
+            "properties":{"base":base_patch,"operations":solid_patches,"response":{"enum":["minimal","changes","full"]}}}}));
+    tools.push(json!({"name":"pattern_holes","description":"Append equally spaced cylindrical cuts to a saved solid. Axis x/y/z uses centre in YZ/ZX/XY respectively. IDs prefix-1 through prefix-count remain independently editable. Defaults to changes.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["pattern"],"properties":{
+            "response":{"enum":["minimal","changes","full"]},
+            "pattern":{"type":"object","additionalProperties":false,
+                "required":["prefix","count","axis","center_mm","span_mm","bolt_circle_mm","diameter_mm"],
+                "properties":{"prefix":session_id,"count":{"type":"integer","minimum":2,"maximum":256},
+                    "axis":{"enum":["x","y","z"]},"center_mm":limits,"span_mm":limits,
+                    "bolt_circle_mm":{"type":"number","exclusiveMinimum":0},"diameter_mm":{"type":"number","exclusiveMinimum":0},"start_deg":{"type":"number"}}
+            }
+        }}}));
     tools.push(json!({"name":"boolean_solid","description":"Append a union, subtraction, or intersection using a snapshot of another constructed solid in the same XYZ datum. Optional uniform outward padding applies to the operand before the boolean.",
         "inputSchema":{"type":"object","additionalProperties":false,"$defs":definitions,"required":["op","other_session"],
             "properties":{"op":{"enum":["union","subtract","intersect"]},"other_session":session_id,"id":session_id,"padding_mm":nonnegative}}}));

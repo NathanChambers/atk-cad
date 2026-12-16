@@ -8,17 +8,46 @@ use std::path::{Path, PathBuf};
 pub(crate) fn lock(project: &Path) -> Result<File, String> {
     let cad = project.join(".cad");
     fs::create_dir_all(&cad).map_err(|error| format!("Open CAD workspace directory: {error}"))?;
-    lock_directory(&cad)
+    lock_directory(&cad, false)
 }
 
 pub(crate) fn lock_active(project: &Path, directory: &Path) -> Result<File, String> {
     let cad = checked_directory(&project.join(".cad"), project)?;
-    let lock = lock_directory(&cad)?;
+    let lock = lock_directory(&cad, false)?;
     checked_directory(directory, &cad)?;
     Ok(lock)
 }
 
-fn lock_directory(cad: &Path) -> Result<File, String> {
+pub(crate) fn lock_session(project: &Path, directory: &Path) -> Result<(File, File), String> {
+    let cad = project.join(".cad");
+    fs::create_dir_all(&cad).map_err(|error| error.to_string())?;
+    let cad = checked_directory(&cad, project)?;
+    let gate = lock_directory(&cad, true)?;
+    let locks = cad.join("locks");
+    fs::create_dir_all(&locks).map_err(|error| error.to_string())?;
+    let locks = checked_directory(&locks, &cad)?;
+    let mut name = directory.file_name().ok_or("Missing session name")?.to_owned();
+    name.push(".lock");
+    Ok((exclusive(&locks.join(name))?, gate))
+}
+
+pub(crate) fn lock_references(project: &Path) -> Result<File, String> {
+    exclusive(&project.join(".cad/locks/references.lock"))
+}
+
+fn exclusive(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| format!("Open {}: {error}", path.display()))?;
+    file.lock().map_err(|error| format!("Lock {}: {error}", path.display()))?;
+    Ok(file)
+}
+
+fn lock_directory(cad: &Path, shared: bool) -> Result<File, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -26,14 +55,14 @@ fn lock_directory(cad: &Path) -> Result<File, String> {
         .truncate(false)
         .open(cad.join("workspace.lock"))
         .map_err(|error| format!("Open workspace lock: {error}"))?;
-    file.lock()
-        .map_err(|error| format!("Lock project workspaces: {error}"))?;
+    let result = if shared { file.lock_shared() } else { file.lock() };
+    result.map_err(|error| format!("Lock project workspaces: {error}"))?;
     Ok(file)
 }
 
 pub(crate) fn trash(project: &Path, directory: &Path) -> Result<Value, String> {
     let cad = checked_directory(&project.join(".cad"), project)?;
-    let _lock = lock_directory(&cad)?;
+    let _lock = lock_directory(&cad, false)?;
     let directory = checked_directory(directory, &cad)
         .map_err(|error| format!("Open active workspace: {error}"))?;
     let session = session_name(&directory)?;
@@ -78,7 +107,7 @@ pub(crate) fn trash(project: &Path, directory: &Path) -> Result<Value, String> {
 
 pub(crate) fn restore(project: &Path, directory: &Path) -> Result<Value, String> {
     let cad = checked_directory(&project.join(".cad"), project)?;
-    let _lock = lock_directory(&cad)?;
+    let _lock = lock_directory(&cad, false)?;
     let session = session_name(directory)?;
     let trash = checked_directory(&cad.join("trash"), &cad)
         .map_err(|error| format!("Open Trash: {error}"))?;

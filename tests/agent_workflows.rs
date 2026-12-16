@@ -2405,3 +2405,27 @@ fn shared_parameters_regenerate_sources_and_reject_invalid_updates_atomically() 
         original
     );
 }
+
+#[test]
+fn mesh_snapshot_freezes_geometry_and_reports_limits_over_cli_and_mcp() {
+    let project = TestDirectory::new();
+    let session = ["--session", "fixture"];
+    let (out, result) = run(&project.0, &session, &json!({
+        "command":"set_solid","solid":{"name":"Block",
+            "base":{"shape":"box","min_mm":[0,0,0],"max_mm":[20,30,40]},"operations":[]}
+    }));
+    assert!(out.status.success(), "{result}");
+    let (_, cli) = run(&project.0, &session, &json!({"command":"mesh_snapshot"}));
+    let (_, mcp) = run(&project.0, &["--session", "fixture", "--mcp"], &json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"mesh_snapshot","arguments":{}}
+    }));
+    let result = &cli["result"];
+    assert_eq!(result["units"], "mm");
+    assert_eq!(result["vertices_frame"], "world");
+    assert_eq!(result["parts"][0]["id"], "fixture");
+    assert!(result["parts"][0]["spec"].is_null());
+    assert!(!result["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(result["parts"][0]["mesh"]["triangles"].as_array().unwrap().len(), 12);
+    assert_eq!(result, &mcp["result"]["structuredContent"]["result"]);
+}

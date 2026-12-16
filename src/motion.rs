@@ -267,6 +267,60 @@ impl CollisionBody {
     }
 }
 
+pub(crate) fn surroundings(
+    bodies: &[CollisionBody],
+    placement: &str,
+    radius: f64,
+    frame: Transform,
+) -> Result<Value, String> {
+    let targets: Vec<_> = bodies.iter().filter(|body| body.item == placement).collect();
+    if targets.is_empty() {
+        return Err(format!("Expected a solid leaf placement at '{placement}'"));
+    }
+    let mut neighbours = Vec::new();
+    for other in bodies.iter().filter(|body| body.item != placement) {
+        let mut gap = f64::INFINITY;
+        let mut overlap = false;
+        for target in &targets {
+            let lower = (0..3).map(|i| {
+                let a = target.bounds.min[i] - other.bounds.max[i];
+                let b = other.bounds.min[i] - target.bounds.max[i];
+                a.max(b).max(0.0).powi(2)
+            }).sum::<f64>().sqrt();
+            if lower > radius || lower > gap {
+                continue;
+            }
+            if target.interference(&target.shape, &target.bounds, other)?.is_some() {
+                overlap = true;
+                gap = 0.0;
+                break;
+            }
+            // min_gap returns the search bound on a miss. Widen past the requested
+            // radius to distinguish an exact boundary match from a truncated result.
+            let limit = radius + radius.max(1.0) * 1e-9;
+            let mut search = (lower + 0.1).min(limit);
+            loop {
+                let distance = target.shape.min_gap(&other.shape, search);
+                if distance < search * (1.0 - 1e-12) || search >= limit {
+                    gap = gap.min(distance);
+                    break;
+                }
+                search = (search * 4.0).min(limit);
+            }
+        }
+        if gap <= radius {
+            neighbours.push((gap, json!({
+                "placement":other.item, "body":other.name, "minimum_gap_mm":gap,
+                "interference":overlap, "bounds_mm":[array(other.bounds.min),array(other.bounds.max)]
+            })));
+        }
+    }
+    neighbours.sort_by(|a,b| a.0.total_cmp(&b.0));
+    let rows: Vec<_> = neighbours.into_iter().map(|(_,row)| row).collect();
+    Ok(json!({"placement":placement,"radius_mm":radius,"source_to_assembly":frame,
+        "neighbours":rows,"tolerance_mm3":MIN_INTERFERENCE_MM3}))
+}
+
 pub(crate) fn check_clearance(bodies: &[CollisionBody]) -> Result<Value, String> {
     check_clearance_pairs(bodies, |_, _| true)
 }

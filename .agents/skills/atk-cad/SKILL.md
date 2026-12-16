@@ -5,9 +5,13 @@ description: Use atk-cad to create, inspect, and export dimensioned parts, engin
 
 # atk-cad
 
+When project intent or source paths are missing and Workspace is available, run `atk workspace brief <task-id-or-asset-uri>`. Follow the relevant decision and reference links. Skip this step for standalone work or a current brief.
+
+If the session is known, skip `list_sessions`. Read the relevant recipe with `inspect`. Preserve units, named parameters and mating geometry. Check affected dimensions and fits.
+
 - Target an existing project directory and a named session with `atk-cad-cli --project DIR --session ID`. Use an attached MCP server when it targets the requested project and session.
 - When configuring stdio MCP, launch `atk-cad-cli --project DIR --session ID --mcp`. Use a separate process for each session.
-- Use `list_sessions` to find saved models and `inspect` to read a model before editing. Use `--commands` or `help` to discover schemas. Pass a command name as `help.topic` for one schema.
+- Use `list_sessions` to find an unknown model. Use `--commands` or `help` to discover schemas. Pass a command name as `help.topic` for one schema.
 - Send native JSON through stdin, `--file FILE`, or `--command JSON`. In MCP, call the tool by name and omit the outer `command` field.
 - Batch commands with known inputs in the same session. Use MCP `batch` with a `commands` array or CLI `--batch --input FILE` with a prepared JSON array. Split the sequence when a later command needs a returned value. After an execution error, use `failed_command` and `replies` to see where to resume. Earlier successful writes stay applied.
 - Use a flat batch of named commands. For several sessions, use `project_batch` with `commands` containing `{session,request}` entries. Include `run_checks` before exports to stop if a saved check fails. Invalid lists fail before execution, and earlier successful steps stay applied on an execution failure.
@@ -25,3 +29,4 @@ description: Use atk-cad to create, inspect, and export dimensioned parts, engin
 - Export STEP from the source part session. Use `export_drawing` for profile-based engineering sheets and `export_stl` for constructed print parts. Pass `output_path` in the export command or `--output FILE` for a single CLI export. Relative output paths resolve from the project directory. Verify the output paths in the replies.
 - When the user wants the viewer, run `atk-cad --project DIR --session ID` and share the printed URL. Use the workspace picker to switch sessions.
 - When diagnosing a workflow, add `--debug` to record native requests and replies. Use `--replay FILE` to read those events.
+- For an editable static handoff to atk-mesh, inspect `mesh_snapshot` (world-space millimetres, already posed). With both release builds present, run `python atk-cad/tools/cad_to_mesh.py --project DIR --session ID --workspace NEW_DIR` from the toolkit root. Keep `cad-source.json` for part identity, material and mounting datums. Mesh receives Y-up metres and separate objects. Constraints and parametric edits stay in CAD.

@@ -18,26 +18,154 @@ pub(crate) enum Patch {
     },
 }
 
-pub(crate) fn apply_patches(list: &mut Value, patches: Vec<Patch>) -> Result<(), String> {
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Response {
+    Minimal,
+    Changes,
+    #[default]
+    Full,
+}
+
+impl Response {
+    pub(crate) fn report(&self, mut result: Value, changes: Vec<Value>) -> Value {
+        if *self == Self::Full {
+            return result;
+        }
+        if *self == Self::Minimal {
+            return json!({"saved":true});
+        }
+        let fields = result.as_object_mut().expect("CAD edit report");
+        for key in ["solid", "recipe", "assembly"] {
+            fields.remove(key);
+        }
+        fields.insert("changes".into(), Value::Array(changes));
+        result
+    }
+}
+
+pub(crate) fn changed_fields(before: &Value, after: &Value) -> Value {
+    let mut changes = Map::new();
+    for key in before
+        .as_object()
+        .into_iter()
+        .flatten()
+        .chain(after.as_object().into_iter().flatten())
+        .map(|(key, _)| key)
+    {
+        if before.get(key) == after.get(key) || changes.contains_key(key) {
+            continue;
+        }
+        let old = &before[key];
+        let new = &after[key];
+        let summary = if old.is_object() && new.is_object() {
+            changed_fields(old, new)
+        } else if old.is_object()
+            || new.is_object()
+            || old.as_array().is_some_and(|v| v.len() > 4)
+            || new.as_array().is_some_and(|v| v.len() > 4)
+        {
+            json!({"changed":true})
+        } else {
+            json!({"before":old,"after":new})
+        };
+        changes.insert(key.clone(), summary);
+    }
+    Value::Object(changes)
+}
+
+pub(crate) fn apply_patches(
+    list: &mut Value,
+    patches: Vec<Patch>,
+    report: Option<&mut Vec<Value>>,
+) -> Result<(), String> {
     let items = list.as_array_mut().ok_or("Expected a list to patch")?;
+    let mut report = report;
     for patch in patches {
         match patch {
-            Patch::Append { value } => items.push(value),
+            Patch::Append { value } => {
+                if let Some(rows) = &mut report {
+                    rows.push(json!({"added":value["id"],"index":items.len()}));
+                }
+                items.push(value);
+            }
             Patch::Update { id, changes } => {
                 if changes.contains_key("id") {
                     return Err("A patch cannot change the identifier of an existing item".into());
                 }
 
                 let index = item_index(items, &id)?;
+                let previous = report.as_ref().map(|_| items[index].clone());
                 merge_object(&mut items[index], changes);
+                if let (Some(rows), Some(old)) = (&mut report, previous) {
+                    if old != items[index] {
+                        rows.push(
+                            json!({"updated":id,"fields":changed_fields(&old,&items[index])}),
+                        );
+                    }
+                }
             }
             Patch::Remove { id } => {
                 let index = item_index(items, &id)?;
                 items.remove(index);
+                if let Some(rows) = &mut report {
+                    rows.push(json!({"removed":id}));
+                }
             }
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HolePattern {
+    prefix: String,
+    count: usize,
+    axis: String,
+    center_mm: [f64; 2],
+    span_mm: [f64; 2],
+    bolt_circle_mm: f64,
+    diameter_mm: f64,
+    #[serde(default)]
+    start_deg: f64,
+}
+
+impl HolePattern {
+    pub(crate) fn operations(self) -> Result<Vec<Patch>, String> {
+        if !(2..=256).contains(&self.count) || self.bolt_circle_mm <= 0.0 || self.diameter_mm <= 0.0
+        {
+            return Err("Expected 2..256 holes and positive circle and hole diameters".into());
+        }
+        if self.prefix.is_empty() || self.span_mm[0] == self.span_mm[1] {
+            return Err("Expected a nonempty ID prefix and nonzero axial span".into());
+        }
+        let axis = match self.axis.as_str() {
+            "x" => 0,
+            "y" => 1,
+            "z" => 2,
+            _ => return Err("Expected axis x, y or z".into()),
+        };
+        let mut patches = Vec::with_capacity(self.count);
+        for index in 0..self.count {
+            let angle = self.start_deg.rem_euclid(360.0) + 360.0 * index as f64 / self.count as f64;
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let [start, end] = self.span_mm.map(|height| {
+                let mut point = [0.0; 3];
+                point[axis] = height;
+                point[(axis + 1) % 3] = self.center_mm[0] + self.bolt_circle_mm * cos / 2.0;
+                point[(axis + 2) % 3] = self.center_mm[1] + self.bolt_circle_mm * sin / 2.0;
+                point
+            });
+            let id = format!("{}-{}", self.prefix, index + 1);
+            patches.push(Patch::Append {
+                value: json!({"op":"subtract","id":id,"tool":{
+                    "shape":"cylinder","start_mm":start,"end_mm":end,"diameter_mm":self.diameter_mm
+                }}),
+            });
+        }
+        Ok(patches)
+    }
 }
 
 pub(crate) fn next_boolean_id(recipe: &Value) -> String {

@@ -13,6 +13,7 @@ mod kinematics;
 mod library;
 mod mcp;
 mod measurement;
+mod mesh_snapshot;
 mod model;
 mod motion;
 mod mounting;

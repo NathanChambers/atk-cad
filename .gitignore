@@ -1,2 +1,24 @@
 /target/
 /.cad/
+
+# Local project state, trials and diagnostics
+/.atk/
+/.audio/
+/.mesh/
+/.ui/
+/.vector/
+/.team/
+/.workspace/
+/.workspaces/
+/.studio/
+/.temp/
+/.playwright-mcp/
+/sessions/
+/workspaces/
+/examples/
+/artifacts/
+/project.json
+/*.log
+*.stackdump
+__pycache__/
+/node_modules/

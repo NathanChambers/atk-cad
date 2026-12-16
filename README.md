@@ -2,6 +2,30 @@
 
 Build dimensioned solid parts with an agent. Export a STEP solid for CAD exchange and a dimensioned engineering sheet for review or printing.
 
+## Editing in context
+
+Use `query_surroundings` on an assembly to find neighbours of a leaf placement. For example, in the FSAE rolling assembly send
+
+```json
+{"command":"query_surroundings","placement":"rc-fl/hub","within":["rc-fl/wheel"],"radius_mm":80}
+```
+
+Omit `within` to search the assembly. The result reports tessellated solid distances at the selected pose. Check interference separately because contact and penetration can both have zero gap. This query does not sweep motion.
+
+To cut several holes on an existing plate in one edit, send
+
+```json
+{"command":"pattern_holes","pattern":{"prefix":"bolt","count":4,"axis":"z","center_mm":[0,0],"span_mm":[-1,11],"bolt_circle_mm":60,"diameter_mm":5}}
+```
+
+The centre coordinates use YZ for X, ZX for Y and XY for Z. The optional `start_deg` defaults to zero. The cuts persist as independent operations named `bolt-1` through `bolt-4`. Edit one with
+
+```json
+{"command":"patch_solid","response":"changes","operations":[{"action":"update","id":"bolt-1","changes":{"tool":{"diameter_mm":6}}}]}
+```
+
+`patch_solid` and `patch_assembly` default to `full`. Use `changes` for edited fields and IDs or `minimal` for a save acknowledgement. The pattern command defaults to `changes`.
+
 ## What you can do
 
 - Build editable solids and dimensioned parts.
@@ -792,3 +816,21 @@ Open a saved model in the CAD viewer and select a placement or use Inspect, Dist
 Omit `id` when exactly one viewer context is active. Otherwise, use the list to identify the tab by model session, mode, and last interaction. The context includes the camera, selected placement IDs, selected placement bounds, measurement references, mode, pose, section, and visibility. `in_view_placements` estimates viewport overlap from projected placement bounds. It does not determine occlusion.
 
 Open **Snapshots** and choose **Save** to capture the current state. Leave the name empty to use a short automatic name such as **Snapshot 1**. Use **Copy** to paste the tool, name, and snapshot ID into an agent prompt. The panel also restores or deletes saved snapshots. Captures survive viewer restarts in `.cad/viewer-snapshots` and do not change geometry. Use `list_viewer_snapshots` and `viewer_snapshot` with an ID to read captures from the CLI or MCP. The CLI flags stale captures when the model or its parameter inputs change. Restore reapplies the camera, matching placements, presentation, and supported modes. Measurement references are recorded for queries.
+## Edit a CAD snapshot in atk-mesh
+
+From the toolkit root, build both tools and choose a **new** destination. The Python 3 companion uses only the standard library and the two checkout release tools.
+
+```powershell
+cargo build --release --locked --bins --manifest-path atk-cad/Cargo.toml
+cargo build --release --locked --bins --manifest-path atk-mesh/Cargo.toml
+python atk-cad/tools/cad_to_mesh.py --project C:/design --session rig --workspace C:/design/.mesh/rig-01
+./atk-mesh/target/release/atk-mesh.exe --workspace C:/design/.mesh/rig-01 --port 0
+```
+
+The CAD command `{"command":"mesh_snapshot"}` is read-only and available through CLI and MCP. It resolves the current CAD preview tessellation for a part, solid or assembly. Vertices already include the saved pose, per-placement overrides and ancestor transforms. The companion converts CAD world millimetres, Z up, to right-handed Mesh metres, Y up, using `[x,z,-y]/1000`. It writes one `cad.obj`, starts a temporary private Mesh editor, imports the geometry through `import_obj`, and assigns each leaf its full placement path prefixed with `CAD ` and a pivot at the transformed source origin. Each occurrence is separately editable, including repeated sources.
+
+Keep `cad-source.json` beside the native `project.json`. It records CAD session, revision, placement IDs, source transforms, top-level joint/pose metadata where present, Mesh object IDs at import, optional `set_part_spec` material and mounting datums in source coordinates, plus transformed `anchors_world` with origins in metres. Direction vectors receive rotation and axis conversion only. The CAD revision identifies geometry dependencies and should not be used to detect changes to specifications. A missing spec is null. Materials are manufacturing labels only. Choose visual finishes in Mesh.
+
+The conversion freezes geometry once. Parameters, constraints, drawing checks and joints remain in CAD. Reconvert to a new destination after CAD changes. Preview triangles can have separate shells or split edges, especially on profiles with holes. Validate topology before further solid operations. A failed import may leave a partial workspace without the completion sidecar. Existing directories are refused. The companion rejects skipped triangles, missing placements and unexpected merged objects. Keep the source stable during conversion.
+
+Run the cross-tool check on Windows with `python tools/atk_run.py run -- python atk-cad/tests/mesh_handoff.py`. It creates and reopens a solid and a two-placement assembly and checks dimensions, a rotated axis, pivots, names, material and overwrite refusal.

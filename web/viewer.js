@@ -300,7 +300,102 @@ function openWorkspacePicker() {
     void projectBrowser.open(selected);
 }
 
+const tabCameras = new Map();
+let explorerTree = [];
+let featureRevision = null;
+let sourceFeatures = [];
+async function loadSourceFeatures() {
+    if (!shown || explorerTree.length || featureRevision === viewRevision) return;
+    const requested = viewRevision;
+    featureRevision = requested;
+    sourceFeatures = [];
+    try {
+        const response = await fetch('/api/measure?session=' + encodeURIComponent(shown));
+        const data = await response.json();
+        if (requested !== viewRevision || !data.ok) return;
+        sourceFeatures = data.result.features.map(feature => ({id:feature.id, name:feature.label || feature.id, feature}));
+        window.dispatchEvent(new Event('atk-assets-changed'));
+    } catch {
+        if (requested === viewRevision) featureRevision = null;
+    }
+}
+let explorerLibrary = new Map();
+async function refreshExplorerLibrary() {
+    try {
+        const response = await fetch('/api/library', {cache: 'no-store'});
+        if (!response.ok) return;
+        const {assets} = await response.json();
+        const rows = new Map(assets.map(asset => [asset.session, {
+            id: asset.session, name: asset.name, tag: asset.session,
+            folder: asset.folder || (asset.kind === 'assembly' ? 'Assemblies' : 'Parts'),
+            uses: [], live: true
+        }]));
+        for (const asset of assets) {
+            for (const use of asset.used_in) rows.get(use.session)?.uses.push('atk://cad/cad-' + asset.session);
+        }
+        explorerLibrary = rows;
+    } catch {
+        // Native session IDs remain available during a library refresh.
+    }
+}
+function explorerPlacement(item) {
+    const key = item.id.split('/').pop();
+    const name = item.label === item.session && key !== item.label ? key + ' · ' + item.label : item.label;
+    return { id: item.id, name: name || key, source: item.session, children: item.children?.map(explorerPlacement) };
+}
+
+window.ATKExplorer?.mount({
+    tool: 'cad',
+    assets: () => workspaces.map(id => explorerLibrary.get(id) || { id }),
+    current: () => selected,
+    version: () => [viewRevision, sourceFeatures.length],
+    refresh: refreshExplorerLibrary,
+    open: item => selectWorkspace(item.id),
+    mode: (mode, open) => {
+        if (!open || mode !== 'Structure') return;
+        if (explorerTree.length) showAssemblyPanel(false);
+        else void loadSourceFeatures();
+    },
+    structure: () => explorerTree.length ? explorerTree.map(explorerPlacement) : sourceFeatures,
+    select: part => {
+        if (part.feature) {
+            measurement.setMode('inspect');
+            measurement.inspectFeature(part.feature);
+        } else focusPlacement(part.id);
+    },
+    actions: part => part.feature ? {'Clear measurement': () => measurement.setMode(null)} : ({
+        'Isolate': () => {
+            if (isolatedView) restoreIsolatedView();
+            focusPlacement(part.id);
+            isolateSelectedPlacement();
+        },
+        'Context': () => {
+            if (isolatedView) restoreIsolatedView();
+            focusPlacement(part.id);
+            ghostRoots = [part.id];
+            applyAssemblyPresentation();
+        },
+        'Instances': () => {
+            if (isolatedView) restoreIsolatedView();
+            ghostRoots = [];
+            const matches = [...assemblyRows].filter(([, row]) => row.item.session === part.source).map(([id]) => id);
+            revealPlacements(matches, false);
+            setSelection(matches);
+            model?.focusRegion(matches);
+        },
+        'Reset view': () => {
+            if (isolatedView) restoreIsolatedView();
+            ghostRoots = [];
+            setSelection([]);
+            model?.fit();
+        }
+    })
+});
+
 function selectWorkspace(id, item = null) {
+    if (shown && shown !== id && model && !modelError) {
+        tabCameras.set(shown, {camera: model.reviewCamera(), selection: selectedItems.slice(), ghost: ghostRoots.slice()});
+    }
     workspacePicker.close();
     const url = new URL(location.href);
     url.searchParams.set('session', id);
@@ -543,6 +638,7 @@ function readReviewContext(encoded) {
 }
 
 function updateWorkspaces(ids, initial) {
+    if (ids.join('|') !== workspaces.join('|')) void refreshExplorerLibrary();
     workspaces = ids;
     if (!workspaces.includes(selected)) selected = workspaces.includes(initial) ? initial : (workspaces[0] ?? null);
     updateWorkspaceLabel();
@@ -581,7 +677,7 @@ function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
     }
 
     assemblyToggle.hidden = !items;
-    if (!items || changedWorkspace) showAssemblyPanel(Boolean(items));
+    if (!items || changedWorkspace) showAssemblyPanel(Boolean(items) && !document.body.classList.contains('atk-expanded'));
 
     const active = document.activeElement;
     const focusedId = active?.closest('[data-assembly-id]')?.dataset.assemblyId;
@@ -589,6 +685,7 @@ function setAssemblyItems(items, changedWorkspace, tree, projectKey) {
     const focusedControl = ['disclosure', 'visibility', 'label'].find(name => before?.[name] === active);
     assemblyRows = new Map();
     const rootItems = tree ?? assemblyItems;
+    explorerTree = rootItems;
     assemblyList.replaceChildren(...rootItems.map(item => createAssemblyRow(item, 0)));
     const names = new Map();
     for (const { item } of assemblyRows.values()) names.set(item.label, (names.get(item.label) ?? 0) + 1);
@@ -1171,6 +1268,7 @@ function parameterFormula(definition, nested = false) {
 }
 
 function clearPart(message) {
+    sourceFeatures = [];
     shown = null;
     savedRevision = null;
     interaction?.setTarget(null);
@@ -1272,6 +1370,13 @@ async function refresh() {
             }
         }
         kinematics.setSource(part.assembly_items ? shown : null, savedRevision, assemblyItems);
+        window.dispatchEvent(new Event('atk-assets-changed'));
+        if (changedWorkspace && !modelError && tabCameras.has(shown) && !pendingPlacement && pendingReview === null) {
+            const saved = tabCameras.get(shown);
+            ghostRoots = saved.ghost.filter(id => assemblyRows.has(id));
+            setSelection(saved.selection.filter(id => assemblyRows.has(id)));
+            model.restoreReviewCamera(saved.camera);
+        }
 
         if (pendingPlacement || pendingReview !== null) {
             if (pendingPlacement) focusPlacement(pendingPlacement, pendingReview === null);

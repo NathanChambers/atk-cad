@@ -1,6 +1,6 @@
 use crate::assembly::{Assembly, AssemblyInput, JointInput};
 use crate::checks::{self, Step};
-use crate::construction::{self, Patch};
+use crate::construction::{self, Patch, Response};
 use crate::datum::DatumDefinition;
 use crate::model::{Part, PartInput};
 use crate::mounting::{self, MountPlacement};
@@ -132,6 +132,7 @@ enum Command {
     RunChecks {
         id: Option<String>,
     },
+    MeshSnapshot,
     AnalysisSnapshot,
     RegisterKinematics {
         id: String,
@@ -144,6 +145,14 @@ enum Command {
     AssemblyBom {
         #[serde(default)]
         placements: Vec<String>,
+    },
+    QuerySurroundings {
+        placement: String,
+        radius_mm: f64,
+        #[serde(default)]
+        within: Vec<String>,
+        #[serde(default)]
+        pose: BTreeMap<String, f64>,
     },
     CheckAssemblyClearance {
         #[serde(default)]
@@ -163,12 +172,20 @@ enum Command {
     },
     PatchSolid {
         #[serde(default)]
+        response: Response,
+        #[serde(default)]
         base: serde_json::Map<String, Value>,
         #[serde(default)]
         operations: Vec<Patch>,
     },
     PatchAssembly {
+        #[serde(default)]
+        response: Response,
         items: Vec<Patch>,
+    },
+    PatternHoles {
+        pattern: construction::HolePattern,
+        response: Option<Response>,
     },
     PlaceByDatum {
         placement: MountPlacement,
@@ -629,7 +646,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::SetPart { part } => {
             let part = Part::new(part)?;
             let document = json!({"version":document_version(&part),"part":part.document()});
-            let _lock = workspace::lock(project_directory(directory)?)?;
+            let _lock = workspace::lock_session(project_directory(directory)?, directory)?;
             save_model(directory, &model_path, &document)?;
             Ok(inspect(&part))
         }
@@ -652,7 +669,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             padding_mm,
         } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut recipe = load_solid_recipe(&model_path, "Open a constructed target solid")?;
             let other_path = session_dir(project, &other_session)?.join("part.json");
             let other =
@@ -674,7 +691,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         }
         Command::RefreshBooleanOperand { id, other_session } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut recipe = load_solid_recipe(&model_path, "Open a constructed target solid")?;
             let snapshot = construction::boolean_operand(&mut recipe, &id)?;
             let session = other_session
@@ -704,7 +721,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             }
 
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut recipe = load_solid_recipe(&model_path, "Open a constructed tube")?;
             if recipe["base"]["shape"] != "round_tube" {
                 return Err("Cope target requires a straight round-tube base".into());
@@ -733,7 +750,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             keep_normal_side,
         } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut recipe = load_solid_recipe(&model_path, "Open a constructed trim target")?;
             let host_directory = session_dir(project, &host_session)?;
             if same_model_path(&host_directory.join("part.json"), &model_path) {
@@ -780,7 +797,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             thread_hand,
         } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let source_path = session_dir(project, &source_session)?.join("part.json");
             if same_model_path(&source_path, &model_path) {
                 return Err("Mirror source and target must be separate sessions".into());
@@ -826,7 +843,7 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         }
         Command::PadSolid { padding_mm } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let recipe = load_solid_recipe(&model_path, "Open a constructed solid to pad it")?;
             let name = recipe["name"].clone();
             let base = construction_snapshot(recipe, Some(padding_mm), None);
@@ -880,26 +897,26 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::SetAssembly { assembly } => {
             let assembly = Assembly::new(assembly)?;
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             save_assembly(directory, &model_path, project, assembly)
         }
         Command::SetJoint { joint } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut assembly = load_assembly(&model_path)?;
             assembly.set_joint(joint)?;
             save_assembly(directory, &model_path, project, assembly)
         }
         Command::SetPose { pose } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut assembly = load_assembly(&model_path)?;
             assembly.set_pose(pose)?;
             save_assembly(directory, &model_path, project, assembly)
         }
         Command::SetCheck { id, steps } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut assembly = load_assembly(&model_path)?;
             checks::set(&mut assembly, id, steps)?;
             save_assembly(directory, &model_path, project, assembly)
@@ -916,6 +933,9 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
                 .ok_or("Open an assembly session for a bill of materials")?;
             assembly.input.bill_of_materials(project, &placements)
         }
+        Command::MeshSnapshot => {
+            crate::mesh_snapshot::snapshot(project_directory(directory)?, session_id(directory)?)
+        }
         Command::AnalysisSnapshot => {
             crate::external_analysis::snapshot(project_directory(directory)?, session_id(directory)?)
         }
@@ -927,6 +947,12 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         }
         Command::InspectKinematics { id } => {
             crate::kinematics::inspect(project_directory(directory)?, session_id(directory)?, &id)
+        }
+        Command::QuerySurroundings { placement, radius_mm, within, pose } => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            assembly.surroundings(project, &parameters, &placement, radius_mm, within, &pose)
         }
         Command::CheckAssemblyClearance { pose, scopes } => {
             let project = project_directory(directory)?;
@@ -956,13 +982,22 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
             let parameters = Parameters::load(project)?;
             load_assembly(&model_path)?.check_motion(project, &parameters, &joint, &pose)
         }
-        Command::PatchSolid { base, operations } => {
+        Command::PatternHoles { pattern, response } => {
+            let operations = pattern.operations()?;
+            execute(directory, Command::PatchSolid {
+                base: Default::default(), operations, response: response.unwrap_or(Response::Changes)
+            })
+        }
+        Command::PatchSolid { base, operations, response } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let mut recipe = load_solid_recipe(
                 &model_path,
                 "Patch a constructed solid in its source session",
             )?;
+            let mut changes = Vec::new();
+            let reporting = response == Response::Changes;
+            let old_base = (reporting && !base.is_empty()).then(|| recipe["base"].clone());
             if base
                 .get("shape")
                 .is_some_and(|shape| *shape != recipe["base"]["shape"])
@@ -974,23 +1009,30 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
                     .ok_or("Missing solid base")?
                     .extend(base);
             }
-            construction::apply_patches(&mut recipe["operations"], operations)?;
-            save_locked_solid(directory, &model_path, project, recipe)
+            if let Some(previous) = old_base && previous != recipe["base"] {
+                changes.push(json!({"base":construction::changed_fields(&previous,&recipe["base"])}));
+            }
+            construction::apply_patches(&mut recipe["operations"], operations, reporting.then_some(&mut changes))?;
+            let result = save_locked_solid(directory, &model_path, project, recipe)?;
+            Ok(response.report(result, changes))
         }
-        Command::PatchAssembly { items } => {
+        Command::PatchAssembly { items, response } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let assembly = load_assembly(&model_path)?;
             let mut input =
                 serde_json::to_value(&assembly.input).map_err(|error| error.to_string())?;
-            construction::apply_patches(&mut input["items"], items)?;
+            let mut changes = Vec::new();
+            let reporting = response == Response::Changes;
+            construction::apply_patches(&mut input["items"], items, reporting.then_some(&mut changes))?;
             let input = serde_json::from_value(input)
                 .map_err(|error| format!("Invalid assembly patch: {error}"))?;
-            save_assembly(directory, &model_path, project, Assembly::new(input)?)
+            let result = save_assembly(directory, &model_path, project, Assembly::new(input)?)?;
+            Ok(response.report(result, changes))
         }
         Command::PlaceByDatum { placement } => {
             let project = project_directory(directory)?;
-            let _lock = workspace::lock(project)?;
+            let _lock = workspace::lock_session(project, directory)?;
             let assembly = load_assembly(&model_path)?;
             let (assembly, report) = mounting::place(assembly, project, placement)?;
             save_assembly(directory, &model_path, project, assembly)?;
@@ -1009,11 +1051,17 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::MeasureElements { from, to } => {
             query::measure(&load_part(&model_path)?, &from, &to)
         }
-        Command::ListFeatures { placement } => measurement::list(&measurement_model(
-            directory,
-            &model_path,
-            placement.as_deref(),
-        )?),
+        Command::ListFeatures { placement: None } => measurement::list(&load_model(&model_path)?),
+        Command::ListFeatures { placement: Some(path) } => {
+            let project = project_directory(directory)?;
+            let parameters = Parameters::load(project)?;
+            let assembly = load_assembly(&model_path)?;
+            let pose = assembly.pose_with(&BTreeMap::new())?;
+            let (model, transform) = assembly.posed_placement(project, &parameters, &path, &pose)?;
+            let mut result = measurement::list(&model)?;
+            result["source_to_assembly"] = json!(transform);
+            Ok(result)
+        }
         Command::MeasureFeatures {
             from,
             to,
@@ -1299,7 +1347,7 @@ fn save_parameter_candidate(
 
 fn save_solid(directory: &Path, path: &Path, recipe: Value) -> Result<Value, String> {
     let project = project_directory(directory)?;
-    let _lock = workspace::lock(project)?;
+    let _lock = workspace::lock_session(project, directory)?;
     save_locked_solid(directory, path, project, recipe)
 }
 
@@ -1411,6 +1459,8 @@ fn save_assembly(
     project: &Path,
     assembly: Assembly,
 ) -> Result<Value, String> {
+    // Serialize graph validation and commit so concurrent references cannot form a cycle.
+    let _references = workspace::lock_references(project)?;
     assembly.validate_references(project, directory)?;
     let document = json!({"version":ASSEMBLY_VERSION,"assembly":assembly.input});
     save_model(directory, path, &document)?;
