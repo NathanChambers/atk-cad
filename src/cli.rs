@@ -596,7 +596,10 @@ fn execute(directory: &Path, command: Command) -> Result<Value, String> {
         Command::Batch { .. } | Command::ProjectBatch { .. } => {
             Err("Nested batches are unsupported".into())
         }
-        Command::Help { topic: None } => Ok(json!({"commands":mcp::catalog()})),
+        Command::Help { topic: None } => Ok(json!({"commands":mcp::catalog(),"read_topic":{"command":"help","topic":"workflow"}})),
+        Command::Help { topic: Some(topic) } if topic == "workflow" => {
+            Ok(json!({"topic":topic,"text":include_str!("../docs/workflow.md")}))
+        }
         Command::Help { topic: Some(topic) } => mcp::command_schema(&topic),
         Command::ListSessions => {
             Ok(json!({"sessions":list_sessions(project_directory(directory)?)}))

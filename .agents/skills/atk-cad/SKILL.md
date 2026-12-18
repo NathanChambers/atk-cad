@@ -1,32 +1,20 @@
 ---
 name: atk-cad
-description: Use atk-cad to create, inspect, and export dimensioned parts, engineering drawings, and assemblies. Apply when the user asks to work with atk-cad models, join checks, STEP, STL, or the CAD viewer.
+description: Use atk-cad to model, inspect and export dimensioned parts, assemblies and engineering drawings or check fits and clearances.
 ---
 
 # atk-cad
 
-When project intent or source paths are missing and Workspace is available, run `atk workspace brief <task-id-or-asset-uri>`. Follow the relevant decision and reference links. Skip this step for standalone work or a current brief.
+## Connect
 
-If the session is known, skip `list_sessions`. Read the relevant recipe with `inspect`. Preserve units, named parameters and mating geometry. Check affected dimensions and fits.
+Prefer direct atk-cad MCP calls. Use `list_workspaces` if the session is unknown. Call `select_workspace` with the absolute project root in `project` and the session ID in `session`. Set `create:true` only for a new session, then use the native creation command. Check `current_workspace` when resuming and reselect when switching projects.
 
-- With dynamic MCP, call `select_workspace` with the absolute project root and session. For a new session set `create:true` and follow with the native creation command. Use `schema` for discovery, `execute` with a native JSON command in `request`, and `preview` for inline images. To switch projects call `select_workspace` again.
-- For a fixed stdio MCP target, launch `atk-cad-cli --project DIR --session ID --mcp`. Use a separate process for each session.
-- Use `list_sessions` to find an unknown model. Use `--commands` or `help` to discover schemas. Pass a command name as `help.topic` for one schema.
-- Send native JSON through stdin, `--file FILE`, or `--command JSON`. In fixed-target MCP, call the tool by name and omit the outer `command` field.
-- Batch commands with known inputs in the same session. Use MCP `batch` with a `commands` array or CLI `--batch --input FILE` with a prepared JSON array. Split the sequence when a later command needs a returned value. After an execution error, use `failed_command` and `replies` to see where to resume. Earlier successful writes stay applied.
-- Use a flat batch of named commands. For several sessions, use `project_batch` with `commands` containing `{session,request}` entries. Include `run_checks` before exports to stop if a saved check fails. Invalid lists fail before execution, and earlier successful steps stay applied on an execution failure.
-- For work that may outlast the CLI or MCP client, submit `batch_submit` with a stable `id` and native `commands`. Poll `batch_status` in the same project and session, with `reply` set to the one-based command index to retrieve a receipt. If acknowledgement is lost, reuse the same ID and commands. If the editor exits mid-job, inspect the saved part and receipts before issuing replacement edits. Use `editor_lease` to pin, renew, or close the job editor once idle.
-- Use `set_part` for a dimensioned extruded profile. Use `set_solid` for editable boolean constructions from boxes, cylinders, embedded recipes, or padded primitives. Both commands replace the session model. Keep separately editable parts in their own sessions and save the full assembly, including any joints, pose and named checks, with one `set_assembly` command.
-- Edit the existing session by default. Inspect its recipe and use `patch_solid` or `patch_assembly` for scoped changes. When replacing a recipe in place, preserve stable operation and placement IDs so measurements, checks and viewer selections still identify the intended geometry. Create a variant session when the user asks for an alternative or comparison.
-- Use named project nodes when recipes only need to share geometry points in the project frame. Move these points with `set_nodes`. Use named parameters for editable dimensions such as reach, rise, and stock size, and update their shared values with `set_parameters`.
-- For parts with the same construction, author one expression-backed solid and place it repeatedly with distinct placement IDs. Use `parameter_overrides` for numeric differences such as upper and lower arm reach. Adjust an existing placement with `patch_assembly`. Model an extra bracket as its own part when it is manufactured separately. Use a dedicated source recipe when the construction differs.
-- For a component that must follow mating geometry, model both mounting features and use their locations as named points with `set_datums`. Reference the same project nodes in the mating recipes and point definitions when the pickups are shared in the project frame. Define an axis between the points with a roll reference. Bind the parent-local frame with `datum_axis` in `set_assembly` or `patch_assembly`, and use `datum_parameters` for source dimensions that must follow named axis lengths. Keep fixed stock sizes independent of those lengths.
-- After moving a pickup, use `list_datums` to inspect exact points and axis lengths and `analysis_snapshot` to inspect the saved assembly's resolved placements and bindings. Check fit separately at each end by comparing the modeled mating features in the same assembly frame, including the required center or axis alignment and seating. Use `list_features` or `measure_features` to inspect supported features in placement source coordinates and the snapshot transforms to compare across placements. Run `check_assembly_clearance` for unintended overlap on the same saved assembly. A clear interference report can also occur when a part is floating free of its mounts.
-- Use display groups to organise items for inspection. Create subassemblies for units that move, are checked, or are reused together.
-- Use `boolean_solid` to union, subtract, or intersect another constructed session in the shared XYZ datum. Optional `padding_mm` uniformly expands the operand before the operation. Use `pad_solid` for an outward offset of the current solid. Embedded recipes are snapshots and keep their references to shared project parameters. Use `refresh_boolean_operand` with its operation ID to update the snapshot when the source recipe changes.
-- Use millimetres. Use `list_elements`, `inspect_element`, and `measure_elements` to query profile-based parts. Use `check_interference` to check fitted parts modeled in a shared datum.
-- For fastener joins, look up the size with `inspect_fastener`. Use `check_fastener_join` on the two cylindrical subtraction operations in their source sessions. Treat its result as a CAD geometry check.
-- Export STEP from the source part session. Use `export_drawing` for profile-based engineering sheets and `export_stl` for constructed print parts. Pass `output_path` in the export command or `--output FILE` for a single CLI export. Relative output paths resolve from the project directory. Verify the output paths in the replies.
-- When the user wants the viewer, run `atk-cad --project DIR --session ID` and share the printed URL. Use the workspace picker to switch sessions.
-- When diagnosing a workflow, add `--debug` to record native requests and replies. Use `--replay FILE` to read those events.
-- For an editable static handoff to atk-mesh, inspect `mesh_snapshot` (world-space millimetres, already posed). With both release builds present, run `python atk-cad/tools/cad_to_mesh.py --project DIR --session ID --workspace NEW_DIR` from the toolkit root. Keep `cad-source.json` for part identity, material and mounting datums. Mesh receives Y-up metres and separate objects. Constraints and parametric edits stay in CAD.
+## Discover
+
+Read `help` with `topic:"workflow"` for authoring guidance. Use `schema` to list commands or pass `name` for parameters.
+
+## Execute
+
+Pass one native JSON command in `execute.request` or a list in `batch.commands`. Use `preview` for inline images. Check results before retrying. Scripts may submit commands and handle results. Try native operations first and limit scripted authoring to demonstrated gaps. Report any fallback.
+
+If MCP is unavailable, send JSON to `atk-cad-cli --project DIR --session ID` via stdin.

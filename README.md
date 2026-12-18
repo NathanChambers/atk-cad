@@ -1,5 +1,7 @@
 # atk-cad
 
+Read the [authoring workflow](docs/workflow.md) or request `{"command":"help","topic":"workflow"}` in the tool.
+
 Build dimensioned solid parts with an agent. Export a STEP solid for CAD exchange and a dimensioned engineering sheet for review or printing.
 
 ## Editing in context

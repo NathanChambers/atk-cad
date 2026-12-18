@@ -641,7 +641,7 @@ pub(crate) fn catalog() -> Value {
     }
 
     tools.push(
-        json!({"name":"help","description":"List CAD commands or look up one command by name.",
+        json!({"name":"help","description":"Read topic workflow for authoring and verification, list CAD commands or look up a command by name.",
             "inputSchema":{"type":"object","additionalProperties":false,
                 "properties":{"topic":{"type":"string","minLength":1}}}
         }),
