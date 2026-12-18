@@ -9,10 +9,10 @@ When project intent or source paths are missing and Workspace is available, run 
 
 If the session is known, skip `list_sessions`. Read the relevant recipe with `inspect`. Preserve units, named parameters and mating geometry. Check affected dimensions and fits.
 
-- Target an existing project directory and a named session with `atk-cad-cli --project DIR --session ID`. Use an attached MCP server when it targets the requested project and session.
-- When configuring stdio MCP, launch `atk-cad-cli --project DIR --session ID --mcp`. Use a separate process for each session.
+- With dynamic MCP, call `select_workspace` with the absolute project root and session. For a new session set `create:true` and follow with the native creation command. Use `schema` for discovery, `execute` with a native JSON command in `request`, and `preview` for inline images. To switch projects call `select_workspace` again.
+- For a fixed stdio MCP target, launch `atk-cad-cli --project DIR --session ID --mcp`. Use a separate process for each session.
 - Use `list_sessions` to find an unknown model. Use `--commands` or `help` to discover schemas. Pass a command name as `help.topic` for one schema.
-- Send native JSON through stdin, `--file FILE`, or `--command JSON`. In MCP, call the tool by name and omit the outer `command` field.
+- Send native JSON through stdin, `--file FILE`, or `--command JSON`. In fixed-target MCP, call the tool by name and omit the outer `command` field.
 - Batch commands with known inputs in the same session. Use MCP `batch` with a `commands` array or CLI `--batch --input FILE` with a prepared JSON array. Split the sequence when a later command needs a returned value. After an execution error, use `failed_command` and `replies` to see where to resume. Earlier successful writes stay applied.
 - Use a flat batch of named commands. For several sessions, use `project_batch` with `commands` containing `{session,request}` entries. Include `run_checks` before exports to stop if a saved check fails. Invalid lists fail before execution, and earlier successful steps stay applied on an execution failure.
 - For work that may outlast the CLI or MCP client, submit `batch_submit` with a stable `id` and native `commands`. Poll `batch_status` in the same project and session, with `reply` set to the one-based command index to retrieve a receipt. If acknowledgement is lost, reuse the same ID and commands. If the editor exits mid-job, inspect the saved part and receipts before issuing replacement edits. Use `editor_lease` to pin, renew, or close the job editor once idle.
